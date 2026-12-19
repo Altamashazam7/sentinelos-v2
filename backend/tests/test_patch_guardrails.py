@@ -26,6 +26,7 @@ from app.models import (
     Organization,
     PatchAttempt,
     PatchStatus,
+    RepoMemory,
     Repository,
     TimelineEvent,
     TimelineEventType,
@@ -1130,6 +1131,189 @@ async def test_post_incidents_records_enqueue_idempotency_and_is_org_scoped(
             )
         ).scalar_one()
         assert incident.enqueued_at is not None
+
+
+async def test_incidents_stats_returns_org_scoped_real_aggregates(
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    now = datetime.now(UTC)
+    base = now - timedelta(hours=1)
+    async with session_factory() as session:
+        org_a = Organization(
+            name="Stats Org A", plan="team", created_at=now - timedelta(minutes=10)
+        )
+        org_b = Organization(name="Stats Org B", plan="team", created_at=now - timedelta(minutes=5))
+        session.add_all([org_a, org_b])
+        await session.flush()
+        repo_a = Repository(
+            org_id=org_a.id, full_name="acme/payments", default_branch="main", language="python"
+        )
+        repo_b = Repository(
+            org_id=org_b.id, full_name="other/payments", default_branch="main", language="python"
+        )
+        session.add_all([repo_a, repo_b])
+        await session.flush()
+        incidents_a = [
+            Incident(
+                org_id=org_a.id,
+                repo_id=repo_a.id,
+                source="manual",
+                title="PR one",
+                status=IncidentStatus.PR_OPENED.value,
+                pr_url="https://github.com/acme/payments/pull/1",
+                llm_cost_usd=0.01,
+                created_at=base,
+                updated_at=base + timedelta(seconds=100),
+            ),
+            Incident(
+                org_id=org_a.id,
+                repo_id=repo_a.id,
+                source="manual",
+                title="PR two",
+                status=IncidentStatus.PR_OPENED.value,
+                pr_url="https://github.com/acme/payments/pull/2",
+                llm_cost_usd=0.03,
+                created_at=base,
+                updated_at=base + timedelta(seconds=300),
+            ),
+            Incident(
+                org_id=org_a.id,
+                repo_id=repo_a.id,
+                source="manual",
+                title="Blocked incident",
+                status=IncidentStatus.BLOCKED.value,
+                llm_cost_usd=0.02,
+                created_at=base,
+                updated_at=base,
+            ),
+            Incident(
+                org_id=org_a.id,
+                repo_id=repo_a.id,
+                source="manual",
+                title="Queued incident",
+                status=IncidentStatus.QUEUED.value,
+                llm_cost_usd=0.0,
+                created_at=base,
+                updated_at=base,
+            ),
+        ]
+        incident_b = Incident(
+            org_id=org_b.id,
+            repo_id=repo_b.id,
+            source="manual",
+            title="Other org PR",
+            status=IncidentStatus.PR_OPENED.value,
+            pr_url="https://github.com/other/payments/pull/9",
+            llm_cost_usd=99.0,
+            created_at=base,
+            updated_at=base + timedelta(seconds=9999),
+        )
+        session.add_all([*incidents_a, incident_b])
+        await session.flush()
+        memories_a = [
+            RepoMemory(
+                repo_id=repo_a.id,
+                error_signature=f"sig-{index}",
+                root_cause_summary="summary",
+                outcome=outcome,
+            )
+            for index, outcome in enumerate(
+                [
+                    MemoryOutcome.MERGED.value,
+                    MemoryOutcome.MERGED.value,
+                    MemoryOutcome.REJECTED.value,
+                    MemoryOutcome.CLOSED.value,
+                ]
+            )
+        ]
+        memories_b = [
+            RepoMemory(
+                repo_id=repo_b.id,
+                error_signature=f"other-{index}",
+                root_cause_summary="summary",
+                outcome=MemoryOutcome.MERGED.value,
+            )
+            for index in range(5)
+        ]
+        session.add_all([*memories_a, *memories_b])
+        await session.commit()
+
+    app = _build_test_app(session_factory)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/incidents/stats")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_incidents": 4,
+        "verified_prs_opened": 2,
+        "prs_merged": 2,
+        "prs_rejected": 2,
+        "acceptance_rate_pct": 50.0,
+        "median_time_to_pr_sec": 200.0,
+        "avg_cost_usd": 0.015,
+    }
+
+
+async def test_organization_settings_view_and_zero_prompt_toggle(
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    async with session_factory() as session:
+        org = Organization(
+            name="Settings Org",
+            plan="team",
+            monthly_run_limit=40,
+            zero_prompt_logging=False,
+        )
+        session.add(org)
+        await session.flush()
+        session.add(
+            Repository(
+                org_id=org.id,
+                full_name="acme/payments",
+                default_branch="main",
+                language="python",
+            )
+        )
+        session.add(
+            Incident(
+                org_id=org.id,
+                source="manual",
+                title="This month incident",
+                status=IncidentStatus.QUEUED.value,
+            )
+        )
+        await session.commit()
+
+    app = _build_test_app(session_factory)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        view = await client.get("/organization")
+        toggled = await client.patch("/organization", json={"zero_prompt_logging": True})
+
+    assert view.status_code == 200
+    body = view.json()
+    assert body["organization"]["name"] == "Settings Org"
+    assert body["organization"]["plan"] == "team"
+    assert body["organization"]["monthly_run_limit"] == 40
+    assert body["organization"]["zero_prompt_logging"] is False
+    assert body["role"] == "admin"
+    assert body["llm_model"]
+    assert body["sandbox_provider"] in {"docker", "daytona"}
+    assert body["repositories"][0]["full_name"] == "acme/payments"
+    assert body["runs_used"] == 1
+    assert len(body["billing_period"]) == 7
+    assert {"llm", "github_app", "sentry"} <= set(body["integrations"])
+    serialized = json.dumps(body).lower()
+    assert "api_key" not in serialized
+    assert "secret" not in serialized
+
+    assert toggled.status_code == 200
+    assert toggled.json()["organization"]["zero_prompt_logging"] is True
 
 
 async def test_get_incidents_filters_by_org_and_detail_returns_timeline(

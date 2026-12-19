@@ -1,0 +1,403 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api, getErrorMessage } from '../api/client';
+import type { IntegrationStatus, OrganizationSettingsOut, SandboxProvider } from '../types';
+
+const INTEGRATION_LABELS: Record<string, string> = {
+  llm: 'LLM router',
+  github_app: 'GitHub App',
+  sentry: 'Sentry webhooks',
+  stripe: 'Stripe billing',
+  langfuse: 'Langfuse tracing',
+  supabase_auth: 'Supabase Auth',
+};
+
+function integrationLabel(key: string): string {
+  return INTEGRATION_LABELS[key] ?? key.replace(/_/g, ' ');
+}
+
+function integrationBadgeClass(status: IntegrationStatus): string {
+  switch (status) {
+    case 'configured':
+      return 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200';
+    case 'unconfigured':
+      return 'border-amber-400/40 bg-amber-500/15 text-amber-200';
+    default:
+      return 'border-slate-600/60 bg-slate-800/60 text-slate-300';
+  }
+}
+
+function sandboxLabel(provider: SandboxProvider): string {
+  return provider === 'docker' ? 'Hardened Docker (local)' : 'Daytona cloud (burst-only)';
+}
+
+function planBadgeClass(plan: OrganizationSettingsOut['organization']['plan']): string {
+  switch (plan) {
+    case 'enterprise':
+      return 'border-violet-400/40 bg-violet-500/15 text-violet-200';
+    case 'growth':
+      return 'border-sky-400/40 bg-sky-500/15 text-sky-200';
+    case 'team':
+      return 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200';
+    default:
+      return 'border-slate-500/40 bg-slate-500/15 text-slate-200';
+  }
+}
+
+export function Settings() {
+  const [data, setData] = useState<OrganizationSettingsOut | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.getOrganizationSettings();
+      setData(result);
+    } catch (err) {
+      setError(getErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function toggleZeroPromptLogging() {
+    if (!data || saving) {
+      return;
+    }
+    if (data.role !== 'admin') {
+      setSaveError('Only organization admins can change zero-prompt logging.');
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    setSavedNotice(null);
+    try {
+      const updated = await api.updateOrganizationSettings({
+        zero_prompt_logging: !data.organization.zero_prompt_logging,
+      });
+      setData(updated);
+      setSavedNotice(
+        updated.organization.zero_prompt_logging
+          ? 'Zero-prompt logging enabled — traces send metadata only.'
+          : 'Zero-prompt logging disabled — prompts remain scrubbed before LiteLLM and Langfuse.',
+      );
+    } catch (err) {
+      setSaveError(getErrorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading && !data) {
+    return (
+      <section className="panel p-6 text-sm text-slate-400" aria-label="Settings">
+        Loading organization settings…
+      </section>
+    );
+  }
+
+  if (error && !data) {
+    return (
+      <section className="panel p-6" aria-label="Settings">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
+          <span>Could not load settings: {error}</span>
+          <button type="button" className="btn btn-ghost py-1 text-xs" onClick={() => void load()}>
+            Retry
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const organization = data.organization;
+  const limit = organization.monthly_run_limit;
+  const used = data.runs_used;
+  const remaining = Math.max(0, limit - used);
+  const usagePct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const barClass =
+    usagePct >= 90 ? 'bg-rose-400' : usagePct >= 70 ? 'bg-amber-400' : 'bg-emerald-400';
+  const zeroPrompt = organization.zero_prompt_logging;
+  const canEdit = data.role === 'admin';
+
+  return (
+    <div className="space-y-5" aria-label="Settings">
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Organization &amp; Plan</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Quota usage for billing period <span className="font-mono">{data.billing_period}</span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" className="btn btn-ghost py-1.5 text-xs" onClick={() => void load()}>
+              Refresh
+            </button>
+          </div>
+        </div>
+        <div className="grid gap-5 p-5 lg:grid-cols-2">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-lg font-semibold text-slate-100">{organization.name}</p>
+              <span
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${planBadgeClass(organization.plan)}`}
+              >
+                {organization.plan}
+              </span>
+              <span className="rounded-md border border-slate-600/60 bg-slate-800/60 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+                role: {data.role}
+              </span>
+            </div>
+            <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
+              <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
+                <dt className="text-[11px] uppercase tracking-wider text-slate-500">Runs used</dt>
+                <dd className="mt-1 text-xl font-semibold tabular-nums text-slate-100">{used}</dd>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
+                <dt className="text-[11px] uppercase tracking-wider text-slate-500">Run limit</dt>
+                <dd className="mt-1 text-xl font-semibold tabular-nums text-slate-100">{limit}</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-4">
+            <div className="flex items-center justify-between text-xs text-slate-400">
+              <span>Plan quota ({data.billing_period})</span>
+              <span className="font-semibold tabular-nums text-slate-200">{usagePct}%</span>
+            </div>
+            <div
+              className="mt-2 h-3 overflow-hidden rounded-full border border-slate-800 bg-slate-900"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={limit}
+              aria-valuenow={used}
+              aria-label="Monthly run quota used"
+            >
+              <div className={`h-full ${barClass}`} style={{ width: `${usagePct}%` }} />
+            </div>
+            <p className="mt-2 text-xs text-slate-400">
+              {used} of {limit} runs used · {remaining} remaining this period
+            </p>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Quota is derived from persisted org-scoped incidents for the current month.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <div className="grid gap-5 xl:grid-cols-2">
+        <section className="panel">
+          <div className="panel-header">
+            <h2 className="panel-title">Runtime &amp; Routing</h2>
+          </div>
+          <div className="space-y-4 p-5 text-sm">
+            <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                Connected LLM model
+              </p>
+              <p className="mt-1 break-all font-mono text-sm text-sky-200">{data.llm_model}</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Fallback chain:{' '}
+                {data.llm_fallback_models.length > 0 ? (
+                  <span className="font-mono">{data.llm_fallback_models.join(' → ')}</span>
+                ) : (
+                  'none configured'
+                )}
+              </p>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  Sandbox provider
+                </p>
+                <p className="mt-1">
+                  <span className="rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-xs font-semibold text-emerald-200">
+                    {data.sandbox_provider}
+                  </span>
+                </p>
+                <p className="mt-1.5 text-xs text-slate-400">{sandboxLabel(data.sandbox_provider)}</p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  Sandbox concurrency cap
+                </p>
+                <p className="mt-1 text-xl font-semibold tabular-nums text-slate-100">
+                  {organization.max_concurrent_sandboxes}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">Per-organization burst concurrency</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <h2 className="panel-title">Zero-Prompt Logging</h2>
+            <span
+              className={
+                zeroPrompt
+                  ? 'rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-200'
+                  : 'rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-amber-200'
+              }
+            >
+              {zeroPrompt ? 'Enabled' : 'Disabled'}
+            </span>
+          </div>
+          <div className="space-y-4 p-5 text-sm">
+            <p className="text-slate-300">
+              {zeroPrompt
+                ? 'Metadata-only tracing is ON: model, tokens, latency, USD cost and schema pass/fail are logged; zero prompt text or source code is sent to tracing or LLM message logging.'
+                : 'Zero-prompt logging is disabled: secrets and PII are scrubbed before every LiteLLM call and Langfuse trace, while scrubbed prompt context still flows to the configured model provider.'}
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={zeroPrompt}
+                aria-label="Toggle zero-prompt logging"
+                disabled={!canEdit || saving}
+                onClick={() => void toggleZeroPromptLogging()}
+                className={`relative inline-flex h-7 w-12 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  zeroPrompt
+                    ? 'border-emerald-400/50 bg-emerald-500/30'
+                    : 'border-slate-600 bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`inline-block h-5 w-5 transform rounded-full bg-slate-100 transition-transform ${
+                    zeroPrompt ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+              <span className="text-xs text-slate-400">
+                {saving ? (
+                  'Saving…'
+                ) : canEdit ? (
+                  'Admins can toggle this org-wide setting.'
+                ) : (
+                  'Admin role required to change this setting.'
+                )}
+              </span>
+            </div>
+            {saveError ? (
+              <div
+                className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-200"
+                role="alert"
+              >
+                {saveError}
+              </div>
+            ) : null}
+            {savedNotice ? (
+              <div
+                className="rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-4 py-3 text-xs text-emerald-200"
+                role="status"
+              >
+                {savedNotice}
+              </div>
+            ) : null}
+          </div>
+        </section>
+      </div>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Integrations &amp; Webhooks</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Configuration presence only. Raw secrets never leave the backend and are never
+              returned to this page.
+            </p>
+          </div>
+        </div>
+        <div className="grid gap-3 p-5 sm:grid-cols-2 lg:grid-cols-3">
+          {Object.entries(data.integrations).map(([key, status]) => (
+            <div
+              key={key}
+              className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-ink-950/50 px-3 py-3"
+            >
+              <span className="text-sm font-medium text-slate-200">{integrationLabel(key)}</span>
+              <span
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${integrationBadgeClass(status)}`}
+              >
+                {status}
+              </span>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Connected Repositories</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              {data.repositories.length} repositor{data.repositories.length === 1 ? 'y' : 'ies'} in
+              this organization
+            </p>
+          </div>
+        </div>
+        <div className="p-5">
+          {data.repositories.length === 0 ? (
+            <p className="rounded-lg border border-dashed border-slate-700 px-4 py-6 text-center text-sm text-slate-400">
+              No repositories connected yet.
+            </p>
+          ) : (
+            <div className="overflow-x-auto rounded-lg border border-slate-800">
+              <table className="min-w-full divide-y divide-slate-800 text-left text-sm">
+                <thead className="bg-ink-950/70 text-[11px] uppercase tracking-wider text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2.5 font-semibold">Repository</th>
+                    <th className="px-3 py-2.5 font-semibold">Branch</th>
+                    <th className="px-3 py-2.5 font-semibold">Language</th>
+                    <th className="px-3 py-2.5 font-semibold">Test command</th>
+                    <th className="px-3 py-2.5 font-semibold">Active</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {data.repositories.map((repo) => (
+                    <tr key={repo.id}>
+                      <td className="px-3 py-2.5 font-mono text-xs text-slate-200">
+                        {repo.full_name}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-xs text-slate-300">
+                        {repo.default_branch}
+                      </td>
+                      <td className="px-3 py-2.5 text-xs text-slate-300">{repo.language}</td>
+                      <td className="px-3 py-2.5 font-mono text-xs text-slate-400">
+                        {repo.test_command || '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-xs">
+                        <span
+                          className={
+                            repo.active
+                              ? 'text-emerald-300'
+                              : 'text-slate-500'
+                          }
+                        >
+                          {repo.active ? 'active' : 'inactive'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

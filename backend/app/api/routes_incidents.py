@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import UTC
+from statistics import median
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,8 +18,10 @@ from app.models import (
     Incident,
     IncidentSource,
     IncidentStatus,
+    MemoryOutcome,
     Organization,
     PatchAttempt,
+    RepoMemory,
     Repository,
     TimelineEvent,
     TimelineEventType,
@@ -42,6 +46,7 @@ from app.schemas import (
     IncidentCreate,
     IncidentDetail,
     IncidentListResponse,
+    IncidentStats,
     IncidentSummary,
     PatchAttemptOut,
     TimelineEventOut,
@@ -346,6 +351,81 @@ async def list_incidents(
         total=int(total),
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get("/incidents/stats", response_model=IncidentStats)
+async def get_incident_stats(
+    db: DbSession,
+    principal: ViewerPrincipal,
+) -> IncidentStats:
+    """Return org-scoped ROI aggregates computed from persisted incidents/memories."""
+
+    total_incidents, avg_cost_raw = (
+        await db.execute(
+            select(
+                func.count(Incident.id),
+                func.coalesce(func.avg(Incident.llm_cost_usd), 0.0),
+            ).where(Incident.org_id == principal.org_id)
+        )
+    ).one()
+
+    verified_prs_opened = (
+        await db.execute(
+            select(func.count(Incident.id)).where(
+                Incident.org_id == principal.org_id,
+                or_(
+                    Incident.status == IncidentStatus.PR_OPENED.value,
+                    Incident.pr_url.is_not(None),
+                ),
+            )
+        )
+    ).scalar_one()
+
+    pr_time_rows = (
+        await db.execute(
+            select(Incident.created_at, Incident.updated_at).where(
+                Incident.org_id == principal.org_id,
+                or_(
+                    Incident.status == IncidentStatus.PR_OPENED.value,
+                    Incident.pr_url.is_not(None),
+                ),
+            )
+        )
+    ).all()
+    durations: list[float] = []
+    for created_at, updated_at in pr_time_rows:
+        if created_at is None or updated_at is None:
+            continue
+        created = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
+        updated = updated_at if updated_at.tzinfo else updated_at.replace(tzinfo=UTC)
+        durations.append(max(0.0, (updated - created).total_seconds()))
+    median_time_to_pr_sec = round(float(median(durations)), 2) if durations else 0.0
+
+    outcome_rows = (
+        await db.execute(
+            select(RepoMemory.outcome, func.count(RepoMemory.id))
+            .join(Repository, RepoMemory.repo_id == Repository.id)
+            .where(Repository.org_id == principal.org_id)
+            .group_by(RepoMemory.outcome)
+        )
+    ).all()
+    outcomes = {str(outcome): int(count) for outcome, count in outcome_rows}
+    prs_merged = outcomes.get(MemoryOutcome.MERGED.value, 0)
+    prs_rejected = outcomes.get(MemoryOutcome.REJECTED.value, 0) + outcomes.get(
+        MemoryOutcome.CLOSED.value, 0
+    )
+    decided = prs_merged + prs_rejected
+    acceptance_rate_pct = round((prs_merged / decided) * 100.0, 2) if decided else 0.0
+
+    return IncidentStats(
+        total_incidents=int(total_incidents or 0),
+        verified_prs_opened=int(verified_prs_opened or 0),
+        prs_merged=prs_merged,
+        prs_rejected=prs_rejected,
+        acceptance_rate_pct=acceptance_rate_pct,
+        median_time_to_pr_sec=median_time_to_pr_sec,
+        avg_cost_usd=round(float(avg_cost_raw or 0.0), 6),
     )
 
 

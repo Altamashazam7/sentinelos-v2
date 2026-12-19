@@ -99,6 +99,20 @@ class RepositoryOut(APIModel):
     created_at: datetime
 
 
+class OrganizationSettingsOut(APIModel):
+    """Settings dashboard view: safe configuration metadata, never raw secrets."""
+
+    organization: OrganizationOut
+    repositories: list[RepositoryOut] = Field(default_factory=list)
+    role: Role
+    llm_model: str
+    llm_fallback_models: list[str] = Field(default_factory=list)
+    sandbox_provider: SandboxProvider
+    integrations: dict[str, IntegrationStatus] = Field(default_factory=dict)
+    runs_used: int = 0
+    billing_period: str
+
+
 # ---------------------------------------------------------------------------
 # Incident requests
 # ---------------------------------------------------------------------------
@@ -277,6 +291,18 @@ class IncidentListResponse(APIModel):
     total: int
     limit: int
     offset: int
+
+
+class IncidentStats(APIModel):
+    """Org-scoped ROI aggregates computed from real persisted rows."""
+
+    total_incidents: int
+    verified_prs_opened: int
+    prs_merged: int
+    prs_rejected: int
+    acceptance_rate_pct: float
+    median_time_to_pr_sec: float
+    avg_cost_usd: float
 
 
 class IncidentAccepted(APIModel):
