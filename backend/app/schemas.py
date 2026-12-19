@@ -285,6 +285,16 @@ class IncidentAccepted(APIModel):
     enqueued: bool
 
 
+class WebhookAccepted(APIModel):
+    """DB-first webhook acknowledgement (always returned with HTTP 202)."""
+
+    status: Literal["accepted", "duplicate", "ignored", "updated"] = "accepted"
+    incident_id: UUID | None = None
+    duplicate: bool = False
+    enqueued: bool = False
+    detail: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Billing / usage / API keys
 # ---------------------------------------------------------------------------

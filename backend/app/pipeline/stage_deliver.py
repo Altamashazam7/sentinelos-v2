@@ -29,7 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import (
@@ -55,7 +55,6 @@ from app.services.github_app import (
     GitHubError,
     GitHubUnavailableError,
     GitHubValidationError,
-    build_installation_clone_url,
     build_pr_body,
 )
 from app.services.memory import store_memory
@@ -332,17 +331,16 @@ async def _push_and_open_pr(
         raise DeliveryUnavailableError(
             "UNAVAILABLE: repository remote origin is not configured for pushing"
         )
-    push_url = origin
     push_secrets: tuple[str, ...] = ()
+    push_token: str | None = None
     scheme = urlsplit(origin).scheme.lower()
     if scheme in {"http", "https"}:
-        token = await github_client.get_installation_token(
+        push_token = await github_client.get_installation_token(
             repo_full_name=repository.full_name,
             installation_id=repository.github_installation_id,
         )
-        push_secrets = (token,)
-        push_url = build_installation_clone_url(repository.full_name, token)
-    await worktree.push(remote_url=push_url, secrets=push_secrets)
+        push_secrets = (push_token,)
+    await worktree.push(remote_url=origin, secrets=push_secrets, auth_token=push_token)
 
     root = incident.root_cause_json if isinstance(incident.root_cause_json, dict) else {}
     error_signature = str(root.get("error_signature") or "").strip() or None
@@ -461,9 +459,33 @@ async def deliver_patch(
         incident_id_value = incident.id
         patch_id_value = patch.id
         patch_attempt_number = patch.attempt_number
+        rejection_message = (
+            f"Rejected by {clean_approver}" + (f": {clean_reason}" if clean_reason else "")
+        )[:MAX_ERROR_MESSAGE_CHARS]
+        # Atomic conditional transition: only one concurrent decision can claim
+        # the incident while it is still awaiting approval.
+        transition = await session.execute(
+            update(Incident)
+            .where(
+                Incident.id == incident_id_value,
+                Incident.org_id == org_id,
+                Incident.status == IncidentStatus.AWAITING_APPROVAL.value,
+            )
+            .values(
+                status=IncidentStatus.TRIAGED.value,
+                error_message=rejection_message,
+                updated_at=utcnow(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if (getattr(transition, "rowcount", 0) or 0) != 1:
+            await session.rollback()
+            raise DeliveryConflictError(
+                "incident is no longer awaiting approval (concurrent decision)"
+            )
         approval = Approval(
-            incident_id=incident.id,
-            patch_attempt_id=patch.id,
+            incident_id=incident_id_value,
+            patch_attempt_id=patch_id_value,
             approved_by=clean_approver,
             decision=ApprovalDecision.REJECTED.value,
             diff_sha256=patch.diff_sha256,
@@ -474,24 +496,19 @@ async def deliver_patch(
         session.add(approval)
         patch.status = PatchStatus.REJECTED.value
         patch.block_reason = clean_reason or f"Rejected by {clean_approver}"
-        incident.status = IncidentStatus.TRIAGED.value
-        incident.error_message = (
-            f"Rejected by {clean_approver}" + (f": {clean_reason}" if clean_reason else "")
-        )[:MAX_ERROR_MESSAGE_CHARS]
-        incident.updated_at = utcnow()
         _timeline(
             session,
-            incident_id=incident.id,
+            incident_id=incident_id_value,
             stage="approval",
             event_type=TimelineEventType.APPROVAL,
             actor=clean_approver,
             message=(
-                f"Patch attempt {patch.attempt_number} rejected by {clean_approver}"
+                f"Patch attempt {patch_attempt_number} rejected by {clean_approver}"
                 + (f": {clean_reason}" if clean_reason else "")
             ),
             payload={
                 "decision": ApprovalDecision.REJECTED.value,
-                "patch_attempt_id": str(patch.id),
+                "patch_attempt_id": str(patch_id_value),
                 "diff_sha256": patch.diff_sha256,
                 "test_sha256": patch.test_sha256,
                 "reason": clean_reason,
@@ -545,8 +562,22 @@ async def deliver_patch(
     stored_diff_sha = patch.diff_sha256
     stored_test_sha = patch.test_sha256
 
-    incident.status = IncidentStatus.APPLYING.value
-    incident.updated_at = utcnow()
+    # Atomic awaiting_approval -> applying transition. The conditional UPDATE is
+    # the single claim: if two approval requests race, exactly one matches a row
+    # and the loser gets 409 without pushing or opening a PR.
+    transition = await session.execute(
+        update(Incident)
+        .where(
+            Incident.id == incident_id_value,
+            Incident.org_id == org_id,
+            Incident.status == IncidentStatus.AWAITING_APPROVAL.value,
+        )
+        .values(status=IncidentStatus.APPLYING.value, updated_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    if (getattr(transition, "rowcount", 0) or 0) != 1:
+        await session.rollback()
+        raise DeliveryConflictError("incident is no longer awaiting approval (concurrent decision)")
     _timeline(
         session,
         incident_id=incident_id_value,

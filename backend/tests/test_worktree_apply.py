@@ -16,6 +16,7 @@ Coverage includes:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import subprocess
@@ -69,6 +70,7 @@ from app.services.github_app import (
 )
 from app.services.worktree import (
     WorktreeApplyError,
+    WorktreePushError,
     isolated_worktree,
 )
 from app.settings import get_settings
@@ -882,6 +884,78 @@ async def test_worktree_cleans_up_unconditionally_when_body_raises(tmp_path: Pat
     assert (
         _git(repo.checkout, "worktree", "list", "--porcelain", env=repo.env).count("worktree ") == 1
     )
+
+
+async def test_worktree_push_uses_ephemeral_per_command_auth_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_local_repo(tmp_path)
+    token = "ghs_" + "T" * 36
+    captured: list[dict[str, Any]] = []
+
+    def fake_run_git_sync(
+        args: Any,
+        *,
+        cwd: Any,
+        safe_dirs: Any,
+        timeout: Any,
+        secrets: Any = (),
+        error_cls: Any = None,
+        extra_env: Any = None,
+    ) -> str:
+        captured.append(
+            {
+                "args": list(args),
+                "cwd": cwd,
+                "safe_dirs": safe_dirs,
+                "timeout": timeout,
+                "secrets": tuple(secrets),
+                "error_cls": error_cls,
+                "extra_env": dict(extra_env) if extra_env else None,
+            }
+        )
+        return ""
+
+    remote_url = "https://github.com/acme/payments.git"
+    async with isolated_worktree(
+        repo.checkout,
+        short_id="auth12345678",
+        base_ref="main",
+        base_tmp_dir=tmp_path / "wt-auth",
+    ) as worktree:
+        with monkeypatch.context() as patched:
+            patched.setattr("app.services.worktree._run_git_sync", fake_run_git_sync)
+            await worktree.push(
+                remote_url=remote_url,
+                secrets=(token,),
+                auth_token=token,
+            )
+            # Embedded credentials in remote URLs are rejected before invoking Git.
+            with pytest.raises(WorktreePushError, match="embedded credentials"):
+                await worktree.push(
+                    remote_url=f"https://x-access-token:{token}@github.com/acme/payments.git",
+                    auth_token=token,
+                )
+
+    assert len(captured) == 1
+    call = captured[0]
+    assert call["args"][0] == "push"
+    assert call["args"][1] == remote_url
+    assert all(token not in arg for arg in call["args"])
+    assert token in call["secrets"]
+    extra_env = call["extra_env"]
+    assert extra_env is not None
+    assert extra_env["GIT_CONFIG_COUNT"] == "1"
+    assert extra_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    encoded = extra_env["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: Basic ")
+    assert base64.b64decode(encoded).decode() == f"x-access-token:{token}"
+    # The checkout's persisted remote config never contains the token.
+    remotes = _git(repo.checkout, "remote", "-v", env=repo.env)
+    assert token not in remotes
+    config_text = _git(repo.checkout, "config", "--list", env=repo.env)
+    assert token not in config_text
+    assert extra_env["GIT_CONFIG_VALUE_0"] not in config_text
 
 
 # ===========================================================================

@@ -23,11 +23,12 @@ Safety properties enforced by this module:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import re
 import subprocess
 import tempfile
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -80,6 +81,7 @@ def _run_git_sync(
     timeout: float = WORKTREE_GIT_TIMEOUT_SECONDS,
     secrets: Sequence[str] = (),
     error_cls: type[WorktreeError] = WorktreeError,
+    extra_env: Mapping[str, str] | None = None,
 ) -> str:
     """Run one scoped Git command and return stdout, scrubbed on failure."""
 
@@ -90,11 +92,14 @@ def _run_git_sync(
         argv.extend(["-c", f"safe.directory={safe_dir.as_posix()}"])
     argv.extend(["-c", "credential.helper=", "-c", "core.quotepath=false", *args])
     display = _sanitize_git_text(" ".join(str(part) for part in args), secrets)
+    env = _git_env()
+    if extra_env:
+        env.update(extra_env)
     try:
         completed = subprocess.run(  # noqa: S603
             argv,
             cwd=str(cwd),
-            env=_git_env(),
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
@@ -218,6 +223,7 @@ class IsolatedWorktree:
         op_timeout: float | None = None,
         secrets: Sequence[str] = (),
         cwd: Path | None = None,
+        extra_env: Mapping[str, str] | None = None,
     ) -> str:
         return await asyncio.to_thread(
             _run_git_sync,
@@ -227,6 +233,7 @@ class IsolatedWorktree:
             timeout=op_timeout if op_timeout is not None else self.timeout_seconds,
             secrets=secrets,
             error_cls=error_cls,
+            extra_env=extra_env,
         )
 
     async def apply_patch(
@@ -336,8 +343,15 @@ class IsolatedWorktree:
         remote: str = "origin",
         remote_url: str | None = None,
         secrets: Sequence[str] = (),
+        auth_token: str | None = None,
     ) -> None:
-        """Push the fix branch without force, never to a protected branch."""
+        """Push the fix branch without force, never to a protected branch.
+
+        ``auth_token`` is passed to Git only through ephemeral per-command
+        ``GIT_CONFIG_*`` environment variables (an HTTP ``Authorization`` extra
+        header). It is never embedded in the remote URL, written to
+        ``.git/config``, or placed on the command line.
+        """
 
         branch = validate_fix_branch(self.branch)
         target = (remote_url or remote).strip()
@@ -345,18 +359,40 @@ class IsolatedWorktree:
             raise WorktreePushError("push remote must be a non-empty name or URL")
         if remote_url is None and not _REMOTE_NAME_RE.fullmatch(target):
             raise WorktreePushError("push remote name is invalid")
+        scheme = urlsplit(target).scheme.lower()
+        if scheme in {"http", "https"} and "@" in urlsplit(target).netloc:
+            raise WorktreePushError(
+                "push remote URL must not contain embedded credentials; use auth_token"
+            )
         display = _sanitize_remote_display(target, secrets)
         refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+        extra_env: dict[str, str] | None = None
+        clean_token = auth_token.strip() if isinstance(auth_token, str) else ""
+        all_secrets: list[str] = list(secrets)
+        if clean_token:
+            if scheme not in {"http", "https"}:
+                raise WorktreePushError("auth_token requires an http(s) push remote")
+            encoded = base64.b64encode(f"x-access-token:{clean_token}".encode()).decode("ascii")
+            header = f"Authorization: Basic {encoded}"
+            parsed = urlsplit(target)
+            base_url = f"{parsed.scheme}://{parsed.netloc}/"
+            extra_env = {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"http.{base_url}.extraheader",
+                "GIT_CONFIG_VALUE_0": header,
+            }
+            all_secrets.extend([clean_token, encoded, header])
         try:
             await self._git(
                 ["push", target, refspec],
                 error_cls=WorktreePushError,
                 op_timeout=WORKTREE_PUSH_TIMEOUT_SECONDS,
-                secrets=secrets,
+                secrets=all_secrets,
+                extra_env=extra_env,
             )
         except WorktreePushError as exc:
             raise WorktreePushError(
-                _sanitize_git_text(f"push failed for {display}: {exc}", secrets)
+                _sanitize_git_text(f"push failed for {display}: {exc}", all_secrets)
             ) from exc
 
 
