@@ -67,8 +67,13 @@ DOCKER_USER = "10001:10001"
 DOCKER_WORKSPACE = "/workspace"
 DOCKER_SOURCE_MOUNT = "/workspace-src"
 DOCKER_INPUT_MOUNT = "/sentinelos-input"
-DOCKER_TMPFS_TMP = "/tmp:rw,nosuid,nodev,size=64m"  # noqa: S108
-DOCKER_TMPFS_WORKSPACE = "/workspace:rw,nosuid,nodev,size=256m"
+# Docker inherits an existing image directory's restrictive permissions for a
+# tmpfs mount unless an explicit mode is supplied. mode=1777 guarantees the
+# non-root sandbox UID (10001) can create files in /tmp and /workspace while
+# keeping the in-container tmpfs non-setuid/non-device. Workspace scripts remain
+# executable because /tmp and /workspace intentionally remain exec-capable.
+DOCKER_TMPFS_TMP = "/tmp:rw,nosuid,nodev,size=64m,mode=1777"  # noqa: S108
+DOCKER_TMPFS_WORKSPACE = "/workspace:rw,nosuid,nodev,size=256m,mode=1777"
 CLEANUP_TIMEOUT_SECONDS = 10.0
 
 DAYTONA_DEFAULT_IMAGE = "python:3.12-slim"
@@ -81,7 +86,11 @@ SUPPORTED_LANGUAGES: frozenset[str] = frozenset({"python", "node", "go"})
 
 _DOCKER_RED_SETUP_SCRIPT = (
     "set -eu\n"
-    "cp -R /workspace-src/. /workspace/\n"
+    # Copy without preserving ownership/timestamps (CAP_CHOWN is dropped); mode
+    # bits are kept so executable test scripts still work. Copied entries are
+    # owned by UID 10001, and only those entries are made owner-writable below.
+    "cp -R --no-preserve=ownership,timestamps /workspace-src/. /workspace/\n"
+    "find /workspace -mindepth 1 -exec chmod u+rwX {} +\n"
     "rm -rf /workspace/.git\n"
     'mkdir -p "/workspace/$(dirname "$SENTINELOS_TEST_PATH")"\n'
     'cp /sentinelos-input/regression_test "/workspace/$SENTINELOS_TEST_PATH"\n'
@@ -342,6 +351,15 @@ def _record_stage(
         buffers.stderr.append(f"=== {stage} stderr ===\n{result.stderr.rstrip()}")
 
 
+def _failure_detail(result: CommandResult, *, max_bytes: int = 2000) -> str:
+    """Return a bounded, scrubbed hint for a failed container command."""
+
+    detail = (result.stderr or result.stdout or "").strip()
+    if not detail:
+        return f"exit code {result.returncode} (no output)"
+    return truncate_output(scrub_text(detail), max_bytes)
+
+
 def _finalize_result(
     *,
     state: _StageOutcome,
@@ -474,6 +492,11 @@ class HardenedDockerSandbox:
             "HOME=/tmp",
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            # Make console-script test runners such as `pytest -q` import the
+            # in-container workspace package (sys.path[0] would otherwise be
+            # /usr/local/bin, not /workspace).
+            f"PYTHONPATH={DOCKER_WORKSPACE}",
             "-v",
             f"{checkout}:{DOCKER_SOURCE_MOUNT}:ro",
             "-v",
@@ -501,14 +524,21 @@ class HardenedDockerSandbox:
     def _write_input_dir(request: SandboxRunRequest) -> Path:
         input_dir = Path(tempfile.mkdtemp(prefix="sentinelos-sandbox-input-"))
         try:
-            (input_dir / "patch.diff").write_text(request.unified_diff, encoding="utf-8")
-            (input_dir / "regression_test").write_text(
-                request.regression_test_code, encoding="utf-8"
-            )
+            # The container runs as UID 10001, not the host process UID, and
+            # mkdtemp creates 0700 directories. Make the read-only bind mount
+            # traversable/readable by the sandbox user without making it writable.
+            input_dir.chmod(0o755)
+            patch_file = input_dir / "patch.diff"
+            patch_file.write_text(request.unified_diff, encoding="utf-8")
+            test_file = input_dir / "regression_test"
+            test_file.write_text(request.regression_test_code, encoding="utf-8")
             script_source = (
                 Path(__file__).with_name("sandbox_apply_patch.py").read_text(encoding="utf-8")
             )
-            (input_dir / "apply_patch.py").write_text(script_source, encoding="utf-8")
+            script_file = input_dir / "apply_patch.py"
+            script_file.write_text(script_source, encoding="utf-8")
+            for file_path in (patch_file, test_file, script_file):
+                file_path.chmod(0o644)
         except Exception:
             shutil.rmtree(input_dir, ignore_errors=True)
             raise
@@ -611,8 +641,12 @@ class HardenedDockerSandbox:
             env={"SENTINELOS_TEST_PATH": test_path},
         )
         if setup_red.returncode != 0:
+            detail = _failure_detail(setup_red)
             _record_stage(buffers, "red-setup", setup_red)
-            buffers.stderr.append("=== red-setup ===\nFailed to prepare sandbox workspace")
+            buffers.stderr.append(
+                "=== red-setup ===\n"
+                f"Failed to prepare sandbox workspace (exit {setup_red.returncode}): {detail}"
+            )
             return
 
         red_result = await run_command(build_regression_command(request, test_path))
@@ -632,21 +666,36 @@ class HardenedDockerSandbox:
             env={"SENTINELOS_TEST_PATH": test_path},
         )
         if setup_green.returncode != 0:
+            detail = _failure_detail(setup_green)
             _record_stage(buffers, "green-setup", setup_green)
             state.green_after_pass = False
-            buffers.stderr.append("=== green-setup ===\nFailed to apply patch in sandbox")
+            buffers.stderr.append(
+                "=== green-setup ===\n"
+                f"Failed to apply patch in sandbox (exit {setup_green.returncode}): {detail}"
+            )
             return
 
         green_result = await run_command(build_regression_command(request, test_path))
         _record_stage(buffers, "green", green_result)
         state.green_after_pass = green_result.returncode == 0
         if not state.green_after_pass:
+            detail = _failure_detail(green_result)
+            buffers.stderr.append(
+                "=== green ===\n"
+                f"Regression test failed after patch (exit {green_result.returncode}): {detail}"
+            )
             return
 
         # ---- Existing tests must still PASS --------------------------------
         existing_result = await run_command(build_existing_command(request, test_path))
         _record_stage(buffers, "existing", existing_result)
         state.existing_tests_pass = _existing_passed(existing_result.returncode, language)
+        if not state.existing_tests_pass:
+            detail = _failure_detail(existing_result)
+            buffers.stderr.append(
+                "=== existing ===\n"
+                f"Existing tests failed (exit {existing_result.returncode}): {detail}"
+            )
 
 
 # ===========================================================================
@@ -989,9 +1038,13 @@ class DaytonaSandbox:
             sandbox, apply_command, cwd=workspace_dir, timeout=exec_timeout
         )
         if apply_result.returncode != 0:
+            detail = _failure_detail(apply_result)
             _record_stage(buffers, "green-setup", apply_result)
             state.green_after_pass = False
-            buffers.stderr.append("=== green-setup ===\nFailed to apply patch in sandbox")
+            buffers.stderr.append(
+                "=== green-setup ===\n"
+                f"Failed to apply patch in sandbox (exit {apply_result.returncode}): {detail}"
+            )
             return
         await _maybe_await(
             sandbox.fs.upload_file(

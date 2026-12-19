@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import inspect
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -208,8 +210,15 @@ def test_docker_run_args_enforce_all_hardening_flags(checkout: Path, tmp_path: P
     assert "--pids-limit=64" in args
     assert "--user=10001:10001" in args
     tmpfs_values = [args[index + 1] for index, value in enumerate(args) if value == "--tmpfs"]
-    assert any(value.startswith("/tmp:") and "size=" in value for value in tmpfs_values)
-    assert any(value.startswith("/workspace:") and "size=" in value for value in tmpfs_values)
+    assert any(
+        value.startswith("/tmp:") and "size=" in value and "mode=1777" in value
+        for value in tmpfs_values
+    )
+    assert any(
+        value.startswith("/workspace:") and "size=" in value and "mode=1777" in value
+        for value in tmpfs_values
+    )
+    assert "PYTHONPATH=/workspace" in args
     volume_values = [args[index + 1] for index, value in enumerate(args) if value == "-v"]
     assert f"{checkout.resolve()}:/workspace-src:ro" in volume_values
     assert any(value.endswith(":/sentinelos-input:ro") for value in volume_values)
@@ -342,10 +351,12 @@ async def test_docker_pytest_exit_5_existing_suite_is_treated_as_no_regression(
 
 
 async def test_docker_setup_failure_marks_unvalidated(checkout: Path) -> None:
+    setup_error = "cp: cannot create '/workspace/app': Permission denied"
+
     def handler(args: list[str], index: int) -> Any:
         del index
         if args[:2] == ["docker", "exec"] and "workspace-src" in " ".join(args):
-            return _command_result(1, "cp: permission denied", "cp failed")
+            return _command_result(1, "", setup_error)
         return None
 
     executor = FakeDockerExecutor(handler)
@@ -356,8 +367,24 @@ async def test_docker_setup_failure_marks_unvalidated(checkout: Path) -> None:
     assert result.existing_tests_pass is None
     assert result.validated is False
     assert "prepare sandbox workspace" in result.stderr
+    assert f"(exit 1): {setup_error}" in result.stderr
     assert len(_pytest_exec_calls(executor)) == 0
     assert executor.cleanup_calls()
+
+
+def test_docker_input_dir_is_readable_by_sandbox_uid(checkout: Path) -> None:
+    request = _make_request(checkout)
+    input_dir = HardenedDockerSandbox._write_input_dir(request)
+    try:
+        for name in ("patch.diff", "regression_test", "apply_patch.py"):
+            assert (input_dir / name).is_file()
+        if os.name != "nt":
+            # The container runs as UID 10001, not the host process UID.
+            assert stat.S_IMODE(input_dir.stat().st_mode) == 0o755
+            for name in ("patch.diff", "regression_test", "apply_patch.py"):
+                assert stat.S_IMODE((input_dir / name).stat().st_mode) == 0o644
+    finally:
+        shutil.rmtree(input_dir, ignore_errors=True)
 
 
 async def test_docker_timeout_returns_unvalidated_and_cleans_up(checkout: Path) -> None:
@@ -1003,7 +1030,7 @@ async def test_hardened_docker_sandbox_real_docker_integration(checkout: Path) -
     )
     result = await runner.run_red_green(_make_request(checkout))
 
-    assert result.validated is True
+    assert result.validated is True, result.stderr
     assert result.provider == SandboxProvider.DOCKER
     assert "AssertionError" in result.stdout or "AssertionError" in result.stderr
     assert (checkout / "app" / "calc.py").read_text(encoding="utf-8") == BUGGY_CALC
