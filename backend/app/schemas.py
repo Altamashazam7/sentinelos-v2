@@ -1,0 +1,357 @@
+"""Pydantic v2 request/response schemas and strict LLM output schemas."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.models import (
+    ApprovalDecision,
+    IncidentSource,
+    IncidentStatus,
+    Language,
+    MemoryOutcome,
+    PatchStatus,
+    Plan,
+    Role,
+    SandboxProvider,
+    TimelineEventType,
+    UsageEventType,
+)
+
+SHA256_HEX_PATTERN = r"^[0-9a-f]{64}$"
+
+
+# ---------------------------------------------------------------------------
+# Base classes
+# ---------------------------------------------------------------------------
+class APIModel(BaseModel):
+    """Base for REST schemas (ORM objects can be validated directly)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class StrictLLMModel(BaseModel):
+    """Base for LLM structured outputs: no extra keys, stripped strings."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+IntegrationStatus = Literal["configured", "unconfigured", "disabled"]
+
+
+class HealthResponse(APIModel):
+    status: Literal["ok", "degraded"]
+    service: str = "sentinelos-api"
+    version: str
+    env: Literal["local", "prod"]
+    db: Literal["ok", "unavailable"]
+    auth_enabled: bool
+    sandbox_provider: SandboxProvider
+    integrations: dict[str, IntegrationStatus]
+
+
+# ---------------------------------------------------------------------------
+# Organization / membership / repository
+# ---------------------------------------------------------------------------
+class OrganizationOut(APIModel):
+    id: UUID
+    name: str
+    plan: Plan
+    stripe_customer_id: str | None = None
+    monthly_run_limit: int
+    max_concurrent_sandboxes: int
+    zero_prompt_logging: bool
+    created_at: datetime
+
+
+class OrganizationSettingsUpdate(APIModel):
+    """Admin-only mutable organization settings."""
+
+    zero_prompt_logging: bool | None = None
+    max_concurrent_sandboxes: int | None = Field(default=None, ge=1, le=20)
+
+
+class MembershipOut(APIModel):
+    id: UUID
+    org_id: UUID
+    supabase_user_id: str
+    email: str | None = None
+    role: Role
+    created_at: datetime
+
+
+class RepositoryOut(APIModel):
+    id: UUID
+    org_id: UUID
+    full_name: str
+    default_branch: str
+    language: Language
+    test_command: str | None = None
+    github_installation_id: int | None = None
+    active: bool
+    created_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Incident requests
+# ---------------------------------------------------------------------------
+class IncidentCreate(APIModel):
+    title: str = Field(min_length=1, max_length=512)
+    repo_id: UUID | None = None
+    source: IncidentSource = IncidentSource.MANUAL
+    severity: str | None = Field(default=None, max_length=32)
+    external_id: str | None = Field(default=None, max_length=255)
+    raw_payload: dict[str, Any] | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _external_id_for_webhook_sources(self) -> IncidentCreate:
+        if self.source in {IncidentSource.GITHUB_ACTIONS, IncidentSource.SENTRY}:
+            if not (self.external_id or "").strip():
+                raise ValueError(f"external_id is required for source '{self.source.value}'")
+        return self
+
+
+class IncidentAnalyzeRequest(APIModel):
+    """Stateless analysis payload (logs, trace, diff)."""
+
+    title: str | None = Field(default=None, max_length=512)
+    logs: str = ""
+    stack_trace: str | None = None
+    diff: str | None = None
+    error_message: str | None = None
+    repo_id: UUID | None = None
+    language: Language | None = None
+
+    @model_validator(mode="after")
+    def _requires_some_evidence(self) -> IncidentAnalyzeRequest:
+        evidence = [
+            self.logs,
+            self.stack_trace or "",
+            self.diff or "",
+            self.error_message or "",
+        ]
+        if not any(part.strip() for part in evidence):
+            raise ValueError("Provide at least one of: logs, stack_trace, diff, error_message")
+        return self
+
+
+class ApplyFixRequest(APIModel):
+    """Human approval payload; hashes must match the stored patch attempt exactly."""
+
+    approved: bool
+    approver: str = Field(min_length=1, max_length=255)
+    patch_attempt_id: UUID
+    diff_sha256: str = Field(pattern=SHA256_HEX_PATTERN)
+    test_sha256: str = Field(pattern=SHA256_HEX_PATTERN)
+    reason: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("approver")
+    @classmethod
+    def _approver_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("approver must not be blank")
+        return cleaned
+
+
+class EvolveRequest(APIModel):
+    repo_id: UUID
+    focus: str | None = Field(default=None, max_length=500)
+    max_risks: int = Field(default=5, ge=1, le=20)
+
+
+class WsTicketResponse(APIModel):
+    ticket: str
+    expires_in: int
+    incident_id: UUID
+
+
+# ---------------------------------------------------------------------------
+# Incident responses
+# ---------------------------------------------------------------------------
+class TimelineEventOut(APIModel):
+    id: UUID
+    incident_id: UUID
+    stage: str
+    event_type: TimelineEventType
+    actor: str
+    message: str
+    payload_json: dict[str, Any] | None = None
+    created_at: datetime
+
+
+class PatchAttemptOut(APIModel):
+    id: UUID
+    incident_id: UUID
+    attempt_number: int
+    target_files: list[str]
+    unified_diff: str
+    regression_test_path: str | None = None
+    regression_test_code: str | None = None
+    diff_sha256: str
+    test_sha256: str
+    files_changed: int
+    lines_changed: int
+    red_before_pass: bool | None = None
+    green_after_pass: bool | None = None
+    existing_tests_pass: bool | None = None
+    sandbox_provider: SandboxProvider | None = None
+    sandbox_duration_sec: float | None = None
+    sandbox_stdout: str | None = None
+    sandbox_stderr: str | None = None
+    status: PatchStatus
+    block_reason: str | None = None
+    created_at: datetime
+
+
+class ApprovalOut(APIModel):
+    id: UUID
+    incident_id: UUID
+    patch_attempt_id: UUID
+    approved_by: str
+    decision: ApprovalDecision
+    diff_sha256: str
+    test_sha256: str
+    reason: str | None = None
+    created_at: datetime
+
+
+class IncidentSummary(APIModel):
+    id: UUID
+    org_id: UUID
+    repo_id: UUID | None = None
+    source: IncidentSource
+    external_id: str | None = None
+    title: str
+    status: IncidentStatus
+    severity: str | None = None
+    confidence: float | None = None
+    pr_url: str | None = None
+    error_message: str | None = None
+    llm_cost_usd: float
+    duration_ms: int | None = None
+    enqueued_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class IncidentDetail(IncidentSummary):
+    raw_payload_scrubbed: dict[str, Any] | None = None
+    root_cause_json: dict[str, Any] | None = None
+    timeline: list[TimelineEventOut] = Field(default_factory=list)
+    patch_attempts: list[PatchAttemptOut] = Field(default_factory=list)
+    approvals: list[ApprovalOut] = Field(default_factory=list)
+
+
+class IncidentListResponse(APIModel):
+    items: list[IncidentSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+# ---------------------------------------------------------------------------
+# Billing / usage / API keys
+# ---------------------------------------------------------------------------
+class UsageLedgerOut(APIModel):
+    id: UUID
+    org_id: UUID
+    incident_id: UUID | None = None
+    event_type: UsageEventType
+    provider: str | None = None
+    model: str | None = None
+    prompt_tokens: int
+    completion_tokens: int
+    cost_usd: float
+    billing_period: str
+    created_at: datetime
+
+
+class RepoMemoryOut(APIModel):
+    id: UUID
+    repo_id: UUID | None = None
+    error_signature: str
+    root_cause_summary: str
+    patch_summary: str | None = None
+    outcome: MemoryOutcome
+    feedback_reason: str | None = None
+    created_at: datetime
+
+
+class ApiKeyCreate(APIModel):
+    name: str = Field(min_length=1, max_length=128)
+    role: Role = Role.VIEWER
+
+
+class ApiKeyOut(APIModel):
+    """API key metadata. Never includes the raw key or its hash."""
+
+    id: UUID
+    org_id: UUID
+    name: str
+    role: Role
+    revoked: bool
+    created_at: datetime
+
+
+class ApiKeyCreated(ApiKeyOut):
+    """Returned exactly once when a key is created."""
+
+    api_key: str = Field(description="Raw API key; shown once and never stored in plaintext.")
+
+
+# ---------------------------------------------------------------------------
+# Strict LLM output schemas (parsed with Pydantic; one repair-retry on failure)
+# ---------------------------------------------------------------------------
+class RootCauseHypothesis(StrictLLMModel):
+    summary: str = Field(min_length=1, max_length=4000)
+    error_signature: str = Field(min_length=3, max_length=512)
+    target_files: list[str] = Field(min_length=1, max_length=20)
+    fix_plan: list[str] = Field(min_length=1, max_length=20)
+    confidence: float = Field(ge=0.0, le=1.0)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=50)
+
+
+class PatchProposal(StrictLLMModel):
+    unified_diff: str = Field(min_length=1)
+    target_files: list[str] = Field(min_length=1, max_length=20)
+    regression_test_path: str = Field(min_length=1, max_length=1024)
+    regression_test_code: str = Field(min_length=1)
+    explanation: str = Field(default="", max_length=2000)
+
+
+class ArchitectureRisk(StrictLLMModel):
+    title: str = Field(min_length=1, max_length=200)
+    severity: Literal["low", "medium", "high", "critical"]
+    summary: str = Field(min_length=1, max_length=2000)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=50)
+
+
+class RefactoringRFC(StrictLLMModel):
+    title: str = Field(min_length=1, max_length=200)
+    rationale: str = Field(min_length=1, max_length=2000)
+    proposed_change: str = Field(min_length=1, max_length=4000)
+    risk: Literal["low", "medium", "high"]
+    estimated_effort: Literal["S", "M", "L", "XL"]
+
+
+class EvolveReport(StrictLLMModel):
+    summary: str = Field(min_length=1, max_length=2000)
+    architecture_risks: list[ArchitectureRisk] = Field(max_length=20)
+    mini_rfcs: list[RefactoringRFC] = Field(max_length=10)
+    cost_notes: list[str] = Field(default_factory=list, max_length=20)
