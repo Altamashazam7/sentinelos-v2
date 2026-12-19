@@ -1,0 +1,24 @@
+# Railway deployment configuration for the SentinelOS API service (repo root).
+#
+# Railway services (same repository, two services + Redis):
+#
+#   1. sentinelos-api     -> this file (start command below)
+#   2. sentinelos-worker  -> override the start command in the Railway dashboard:
+#            uv run --no-dev --directory backend arq app.worker.WorkerSettings
+#        (no public domain, no healthcheck)
+#   3. sentinelos-redis   -> Railway Redis, REDIS_URL injected into both services
+#
+# Set a hard spend cap on the workspace on Day 1.
+# Required backend variables are documented in backend/.env.example.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "backend/Dockerfile"
+
+[deploy]
+startCommand = "uv run --no-dev --directory backend uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
+numReplicas = 1

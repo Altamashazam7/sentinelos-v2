@@ -1,0 +1,57 @@
+[project]
+name = "sentinelos-backend"
+version = "0.1.0"
+description = "SentinelOS backend: evidence-driven incident investigation, sandbox-verified patches, and approval-gated pull requests."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "aiosqlite>=0.20",
+    "asyncpg>=0.29",
+    "alembic>=1.13",
+    "httpx>=0.27",
+    "litellm>=1.50",
+    "arq>=0.26",
+    "redis>=5.0",
+    "PyJWT[crypto]>=2.8",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+# Cloud sandbox runner. Kept optional so local/offline installs stay lean.
+daytona = ["daytona-sdk>=0.20"]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.6",
+    "respx>=0.21",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S"]
+ignore = [
+    # Long fixture strings / URLs are common in tests and prompts.
+    "E501",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "S311"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]

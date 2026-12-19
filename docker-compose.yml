@@ -1,0 +1,67 @@
+# SentinelOS local infrastructure.
+#
+#   docker compose up -d redis                  # default: Redis only
+#   docker compose --profile postgres up -d     # + Postgres 16 with pgvector
+#   docker compose --profile ollama up -d       # + local Ollama LLM runtime
+#
+# The backend/frontend run on the host (or in WSL2) via `just dev`, `just worker`,
+# and `just frontend`; only stateful infrastructure lives in Docker locally.
+
+name: sentinelos
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: sentinelos-redis
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  postgres:
+    # Optional: production uses Supabase Postgres. This mirrors it locally.
+    image: pgvector/pgvector:pg16
+    container_name: sentinelos-postgres
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: sentinelos
+      POSTGRES_PASSWORD: sentinelos-local-only
+      POSTGRES_DB: sentinelos
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentinelos -d sentinelos"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  ollama:
+    # Optional: local LLM runtime for offline/OSS mode (LLM_MODEL=ollama/<model>).
+    image: ollama/ollama:latest
+    container_name: sentinelos-ollama
+    profiles: ["ollama"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  postgres-data:
+  ollama-data:

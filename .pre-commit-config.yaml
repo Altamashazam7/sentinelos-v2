@@ -1,0 +1,19 @@
+# Local pre-commit hooks. Install once with:
+#   uv tool install pre-commit ; pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff
+        name: ruff (lint, autofix)
+        args: ["--fix"]
+        files: ^backend/.*\.pyi?$
+      - id: ruff-format
+        name: ruff (format)
+        files: ^backend/.*\.pyi?$
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        name: gitleaks (secret scan)
