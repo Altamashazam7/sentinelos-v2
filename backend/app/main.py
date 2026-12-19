@@ -10,6 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.routes_health import router as health_router
+from app.api.routes_incidents import router as incidents_router
+from app.api.routes_ws import router as ws_router
 from app.db import dispose_db, init_db
 from app.security import close_ws_ticket_store
 from app.settings import Settings, get_settings
@@ -60,6 +62,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.include_router(health_router)
+    application.include_router(incidents_router)
+    application.include_router(ws_router)
     return application
 
 

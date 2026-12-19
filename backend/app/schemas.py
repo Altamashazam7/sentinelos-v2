@@ -265,6 +265,12 @@ class IncidentListResponse(APIModel):
     offset: int
 
 
+class IncidentAccepted(APIModel):
+    incident_id: UUID
+    status: IncidentStatus
+    enqueued: bool
+
+
 # ---------------------------------------------------------------------------
 # Billing / usage / API keys
 # ---------------------------------------------------------------------------
@@ -355,3 +361,13 @@ class EvolveReport(StrictLLMModel):
     architecture_risks: list[ArchitectureRisk] = Field(max_length=20)
     mini_rfcs: list[RefactoringRFC] = Field(max_length=10)
     cost_notes: list[str] = Field(default_factory=list, max_length=20)
+
+
+class IncidentAnalyzeResponse(APIModel):
+    hypothesis: RootCauseHypothesis
+    provider: str
+    model: str
+    cost_usd: float
+    latency_ms: int
+    evidence_estimated_tokens: int
+    memory_matches: int = 0
