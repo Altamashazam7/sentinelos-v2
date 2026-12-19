@@ -82,7 +82,7 @@ class OrganizationSettingsUpdate(APIModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     zero_prompt_logging: bool | None = None
-    max_concurrent_sandboxes: int | None = Field(default=None, ge=1, le=20)
+    max_concurrent_sandboxes: int | None = Field(default=None, ge=1, le=50)
 
     @field_validator("name")
     @classmethod

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes_health import _integration_statuses
 from app.db import get_db
-from app.models import Organization, Repository
+from app.models import Organization, Plan, Repository
 from app.schemas import (
     OrganizationOut,
     OrganizationSettingsOut,
@@ -26,6 +26,13 @@ router = APIRouter(tags=["organization"])
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 ViewerPrincipal = Annotated[Principal, Depends(require_viewer)]
 AdminPrincipal = Annotated[Principal, Depends(require_admin)]
+
+PLAN_MAX_CONCURRENT_SANDBOXES: dict[Plan, int] = {
+    Plan.FREE: 1,
+    Plan.TEAM: 3,
+    Plan.GROWTH: 10,
+    Plan.ENTERPRISE: 50,
+}
 
 
 def _app_settings(request: Request) -> Settings:
@@ -112,6 +119,16 @@ async def update_organization_settings(
         organization.zero_prompt_logging = payload.zero_prompt_logging
         changed = True
     if payload.max_concurrent_sandboxes is not None:
+        try:
+            plan = Plan(organization.plan)
+        except ValueError:
+            plan = Plan.FREE
+        cap = PLAN_MAX_CONCURRENT_SANDBOXES[plan]
+        if payload.max_concurrent_sandboxes > cap:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"max_concurrent_sandboxes for plan '{plan.value}' cannot exceed {cap}",
+            )
         organization.max_concurrent_sandboxes = payload.max_concurrent_sandboxes
         changed = True
     if changed:

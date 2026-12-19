@@ -643,7 +643,7 @@ async def test_patch_organization_rejects_billing_fields_and_allows_non_billing(
             json={
                 "name": "Renamed Org",
                 "zero_prompt_logging": True,
-                "max_concurrent_sandboxes": 4,
+                "max_concurrent_sandboxes": 3,
             },
         )
 
@@ -652,7 +652,7 @@ async def test_patch_organization_rejects_billing_fields_and_allows_non_billing(
     accepted_body = accepted.json()
     assert accepted_body["organization"]["name"] == "Renamed Org"
     assert accepted_body["organization"]["zero_prompt_logging"] is True
-    assert accepted_body["organization"]["max_concurrent_sandboxes"] == 4
+    assert accepted_body["organization"]["max_concurrent_sandboxes"] == 3
     assert accepted_body["organization"]["plan"] == "team"
     assert accepted_body["organization"]["monthly_run_limit"] == 40
     assert accepted_body["organization"]["stripe_customer_id"] == "cus_original"
@@ -663,6 +663,48 @@ async def test_patch_organization_rejects_billing_fields_and_allows_non_billing(
         assert org.plan == Plan.TEAM.value
         assert org.monthly_run_limit == 40
         assert org.stripe_customer_id == "cus_original"
+
+
+@pytest.mark.parametrize(
+    ("plan", "cap"),
+    [
+        (Plan.FREE, 1),
+        (Plan.TEAM, 3),
+        (Plan.GROWTH, 10),
+        (Plan.ENTERPRISE, 50),
+    ],
+)
+async def test_patch_organization_caps_max_concurrent_sandboxes_by_plan(
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    plan: Plan,
+    cap: int,
+) -> None:
+    _configure_env(monkeypatch, auth_enabled=False)
+    org_id = await _seed_org(
+        session_factory,
+        name=f"{plan.value} Cap Org",
+        plan=plan,
+        monthly_run_limit=10,
+    )
+    app = _build_test_app(session_factory)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        at_cap = await client.patch("/organization", json={"max_concurrent_sandboxes": cap})
+        above_cap = await client.patch("/organization", json={"max_concurrent_sandboxes": cap + 1})
+
+    assert at_cap.status_code == 200, at_cap.text
+    assert at_cap.json()["organization"]["max_concurrent_sandboxes"] == cap
+    assert above_cap.status_code == 422, above_cap.text
+    detail = above_cap.json()["detail"]
+    if isinstance(detail, str):
+        assert plan.value in detail
+        assert str(cap) in detail
+
+    async with session_factory() as session:
+        org = await session.get(Organization, org_id)
+        assert org is not None
+        assert org.max_concurrent_sandboxes == cap
 
 
 # ===========================================================================
