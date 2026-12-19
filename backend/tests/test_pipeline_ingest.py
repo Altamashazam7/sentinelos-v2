@@ -7,7 +7,8 @@ import inspect
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -217,6 +218,68 @@ def test_ensure_within_root_accepts_inside_and_rejects_escapes(repo_root: Path) 
         repository.ensure_within_root(repo_root, repo_root, allow_root=False)
     with pytest.raises(RepositoryPathError):
         repository.validate_repository_root(repo_root / "missing-root")
+
+
+def test_ensure_within_root_accepts_valid_absolute_posix_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulate POSIX path rules on any host (including Windows).
+
+    Regression: ``PureWindowsPath('/tmp/...').root`` is ``'\\\\'``, which used to
+    reject every valid POSIX absolute path under ``root`` on Linux, even when
+    ``root`` and ``candidate`` were identical.
+    """
+
+    root = "/tmp/pytest-of-runner/pytest-0/test_valid_proposal_passes_gua0/checkout"
+    outside = "/tmp/pytest-of-runner/pytest-0/outside/secret.txt"
+
+    class SimulatedPosixPath(PurePosixPath):
+        existing_dirs = frozenset({root, "/"})
+
+        def resolve(self, strict: bool = False) -> SimulatedPosixPath:
+            del strict
+            return type(self)(self)
+
+        def exists(self) -> bool:
+            return str(self) in self.existing_dirs
+
+        def is_dir(self) -> bool:
+            return str(self) in self.existing_dirs
+
+        def expanduser(self) -> SimulatedPosixPath:
+            return self
+
+    monkeypatch.setattr(repository, "Path", SimulatedPosixPath)
+    monkeypatch.setattr(repository, "os", SimpleNamespace(name="posix"))
+
+    # Same path as root, absolute path inside root, and relative path all work.
+    assert repository.ensure_within_root(root, root) == PurePosixPath(root)
+    candidate = f"{root}/app.py"
+    assert repository.ensure_within_root(root, candidate) == PurePosixPath(candidate)
+    assert repository.ensure_within_root(root, "app.py") == PurePosixPath(candidate)
+    # POSIX root itself is a valid absolute root directory.
+    assert repository.ensure_within_root("/", "/tmp/file.py") == PurePosixPath("/tmp/file.py")
+
+    with pytest.raises(RepositoryPathError, match="traversal"):
+        repository.ensure_within_root(root, f"{root}/../outside/secret.txt")
+    with pytest.raises(RepositoryPathError, match="resolves outside"):
+        repository.ensure_within_root(root, outside)
+    with pytest.raises(RepositoryPathError, match="resolves outside"):
+        repository.ensure_within_root(root, root, allow_root=False)
+    with pytest.raises(RepositoryPathError, match="NUL"):
+        repository.ensure_within_root(root, f"{root}/bad\x00name.py")
+
+    # Foreign Windows paths must still be rejected when running on POSIX.
+    for foreign in (
+        "C:\\Windows\\System32\\drivers\\etc\\hosts",
+        "C:/Windows/System32/drivers/etc/hosts",
+        "C:relative\\path",
+        "\\\\server\\share\\secret.txt",
+        "//server/share/secret.txt",
+        "\\rooted\\path",
+    ):
+        with pytest.raises(RepositoryPathError, match="outside the allowed root"):
+            repository.ensure_within_root(root, foreign)
 
 
 def test_resolve_repository_path_rejects_traversal_absolute_and_git_internals(

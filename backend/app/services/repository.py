@@ -274,7 +274,11 @@ def ensure_within_root(
         raise RepositoryPathError("path traversal ('..') is not allowed")
     if os.name != "nt":
         windows = PureWindowsPath(raw)
-        if windows.drive or windows.root or raw.startswith("\\\\"):
+        # On POSIX, PureWindowsPath treats a leading '/' of every valid POSIX
+        # absolute path as a Windows root ('\\'), so ``windows.root`` must not
+        # be used here. Reject only Windows drive/UNC prefixes and paths rooted
+        # with a backslash, which cannot be valid POSIX absolute paths.
+        if windows.drive or raw.startswith("\\"):
             raise RepositoryPathError("absolute path resolves outside the allowed root")
 
     candidate_path = Path(raw)
