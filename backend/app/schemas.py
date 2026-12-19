@@ -219,6 +219,20 @@ class PatchAttemptOut(APIModel):
     created_at: datetime
 
 
+class ApplyFixResponse(APIModel):
+    """Result of a human approval/rejection processed by ``POST /incident/apply-fix``."""
+
+    incident_id: UUID
+    patch_attempt_id: UUID
+    approval_id: UUID
+    decision: ApprovalDecision
+    status: IncidentStatus
+    pr_url: str | None = None
+    branch: str | None = None
+    commit_sha: str | None = None
+    message: str | None = None
+
+
 class ApprovalOut(APIModel):
     id: UUID
     incident_id: UUID

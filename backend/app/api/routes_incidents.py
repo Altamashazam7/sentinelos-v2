@@ -23,9 +23,18 @@ from app.models import (
     TimelineEventType,
     utcnow,
 )
+from app.pipeline.orchestrator import SandboxUnavailableError
+from app.pipeline.stage_deliver import (
+    DeliveryConflictError,
+    DeliveryNotFoundError,
+    DeliveryUnavailableError,
+    deliver_patch,
+)
 from app.pipeline.stage_diagnose import MAX_MEMORY_MATCHES, diagnose
 from app.pipeline.stage_ingest import build_evidence_bundle
 from app.schemas import (
+    ApplyFixRequest,
+    ApplyFixResponse,
     ApprovalOut,
     IncidentAccepted,
     IncidentAnalyzeRequest,
@@ -46,9 +55,11 @@ from app.security import (
     scrub_payload,
     scrub_text,
 )
+from app.services.github_app import GitHubAppClient
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import query_similar_memories
-from app.settings import Settings
+from app.services.sandbox import UnavailableSandboxRunner, create_sandbox_runner
+from app.settings import Settings, get_settings
 from app.worker import enqueue_incident as default_enqueue_incident
 
 router = APIRouter(tags=["incidents"])
@@ -294,6 +305,16 @@ async def analyze_incident(
     )
 
 
+def _sandbox_runner_for_request(request: Request, settings: Settings):
+    injected = getattr(request.app.state, "sandbox_runner", None)
+    if injected is not None:
+        return injected
+    try:
+        return create_sandbox_runner(settings)
+    except SandboxUnavailableError as exc:
+        return UnavailableSandboxRunner(str(exc))
+
+
 @router.get("/incidents", response_model=IncidentListResponse)
 async def list_incidents(
     db: DbSession,
@@ -325,6 +346,98 @@ async def list_incidents(
         total=int(total),
         limit=limit,
         offset=offset,
+    )
+
+
+@router.post("/incident/apply-fix", response_model=ApplyFixResponse)
+async def apply_fix(
+    payload: ApplyFixRequest,
+    request: Request,
+    db: DbSession,
+    principal: ApproverPrincipal,
+) -> ApplyFixResponse:
+    """Hash-verified approval/rejection of a validated patch attempt.
+
+    Approval requires exact ``diff_sha256`` + ``test_sha256`` matches, applies
+    the patch in an isolated temporary worktree, re-verifies red->green in a
+    sandbox, pushes the ``sentinelos/fix-*`` branch without force and opens a
+    review-ready PR (never auto-merged). Rejection records an immutable audit
+    row and stores feedback in ``repo_memory``.
+    """
+
+    incident_id = (
+        await db.execute(
+            select(Incident.id)
+            .join(PatchAttempt, PatchAttempt.incident_id == Incident.id)
+            .where(
+                PatchAttempt.id == payload.patch_attempt_id,
+                Incident.org_id == principal.org_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if incident_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Patch attempt not found for this organization",
+        )
+
+    settings = _app_settings(request) or get_settings()
+    injected_client = getattr(request.app.state, "github_client", None)
+    github_client = injected_client if injected_client is not None else GitHubAppClient(settings)
+    owns_client = injected_client is None
+    source_checkout = getattr(request.app.state, "delivery_checkout", None)
+    remote_url = getattr(request.app.state, "delivery_remote_url", None)
+    sandbox_runner = _sandbox_runner_for_request(request, settings)
+    try:
+        result = await deliver_patch(
+            db,
+            incident_id=incident_id,
+            org_id=principal.org_id,
+            approved=payload.approved,
+            approver=payload.approver,
+            patch_attempt_id=payload.patch_attempt_id,
+            diff_sha256=payload.diff_sha256,
+            test_sha256=payload.test_sha256,
+            reason=payload.reason,
+            actor=getattr(principal, "actor", None) or payload.approver,
+            source_checkout=source_checkout,
+            remote_url=remote_url,
+            sandbox_runner=sandbox_runner,
+            github_client=github_client,
+            settings=settings,
+        )
+    except DeliveryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=scrub_text(str(exc))[:500],
+        ) from exc
+    except DeliveryConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=scrub_text(str(exc))[:1000],
+        ) from exc
+    except DeliveryUnavailableError as exc:
+        detail = scrub_text(str(exc))
+        if not detail.upper().startswith("UNAVAILABLE"):
+            detail = f"UNAVAILABLE: {detail}"
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=detail[:1000],
+        ) from exc
+    finally:
+        if owns_client:
+            await github_client.aclose()
+
+    return ApplyFixResponse(
+        incident_id=result.incident_id,
+        patch_attempt_id=result.patch_attempt_id,
+        approval_id=result.approval_id,
+        decision=result.decision,
+        status=result.status,
+        pr_url=result.pr_url,
+        branch=result.branch,
+        commit_sha=result.commit_sha,
+        message=result.message,
     )
 
 
