@@ -54,12 +54,12 @@ from app.schemas import RootCauseHypothesis
 from app.security import scrub_payload, scrub_text
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import MemoryMatch, query_similar_memories
+from app.services.output import truncate_output
 from app.settings import Settings, get_settings
 
 MIN_PATCH_CONFIDENCE = 0.5
 MAX_MEMORY_MATCHES = 5
 MAX_TIMELINE_MESSAGE_CHARS = 4000
-MAX_SANDBOX_OUTPUT_CHARS = 8000
 MAX_ERROR_MESSAGE_CHARS = 2000
 
 
@@ -80,6 +80,8 @@ class SandboxRunRequest:
     test_sha256: str
     language: str = "python"
     test_command: str | None = None
+    org_id: UUID | None = None
+    max_concurrent_sandboxes: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -644,6 +646,8 @@ async def _run_pipeline(
                 test_sha256=validated.test_sha256,
                 language=repository.language if repository is not None else "python",
                 test_command=repository.test_command if repository is not None else None,
+                org_id=org.id,
+                max_concurrent_sandboxes=max(1, int(org.max_concurrent_sandboxes or 2)),
             )
             try:
                 sandbox_result = await sandbox_runner.run_red_green(request)
@@ -684,12 +688,12 @@ async def _run_pipeline(
                 attempt_row.sandbox_duration_sec = max(0.0, float(sandbox_result.duration_sec))
             except (TypeError, ValueError):
                 attempt_row.sandbox_duration_sec = 0.0
-            attempt_row.sandbox_stdout = scrub_text(sandbox_result.stdout or "")[
-                :MAX_SANDBOX_OUTPUT_CHARS
-            ]
-            attempt_row.sandbox_stderr = scrub_text(sandbox_result.stderr or "")[
-                :MAX_SANDBOX_OUTPUT_CHARS
-            ]
+            attempt_row.sandbox_stdout = truncate_output(
+                scrub_text(truncate_output(sandbox_result.stdout or ""))
+            )
+            attempt_row.sandbox_stderr = truncate_output(
+                scrub_text(truncate_output(sandbox_result.stderr or ""))
+            )
 
             if sandbox_result.validated:
                 attempt_row.status = PatchStatus.VALIDATED.value

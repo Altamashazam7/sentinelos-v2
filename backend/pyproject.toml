@@ -27,7 +27,7 @@ daytona = ["daytona-sdk>=0.20"]
 dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
-    "ruff>=0.6",
+    "ruff==0.17.8",
     "respx>=0.21",
 ]
 
@@ -40,6 +40,14 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 addopts = "-ra"
+# Ignore exactly the three pydantic ReadOnly TypedDict warnings emitted for
+# LiteLLM's ChatCompletionThinkingBlock, ChatCompletionRedactedThinkingBlock and
+# ChatCompletionReasoningItem models. All other warnings remain visible.
+filterwarnings = [
+    "ignore:Item 'index' on TypedDict class 'ChatCompletionThinkingBlock' is using the .ReadOnly. qualifier:UserWarning",
+    "ignore:Item 'index' on TypedDict class 'ChatCompletionRedactedThinkingBlock' is using the .ReadOnly. qualifier:UserWarning",
+    "ignore:Item 'summary' on TypedDict class 'ChatCompletionReasoningItem' is using the .ReadOnly. qualifier:UserWarning",
+]
 
 [tool.ruff]
 target-version = "py312"

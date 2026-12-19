@@ -58,7 +58,10 @@ _BEARER_RE = re.compile(
     r"(?i)\b(Bearer)\s+(?!token\b|tokens\b|authentication\b|authorization\b|header\b|scheme\b)"
     r"([A-Za-z0-9._~+/=-]{8,})"
 )
-_URL_PASSWORD_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^:/\s@]+:)([^@/\s]+)(@)")
+_URL_PASSWORD_RE = re.compile(
+    r"(?<![A-Za-z0-9+.-])"
+    r"([A-Za-z][A-Za-z0-9+.-]{0,31}+://[^:/\s@]++:)([^@/\s]++)@"
+)
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&;](?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?token|auth)=)"
     r"([^&\s'\"#]+)"
@@ -79,7 +82,7 @@ _GENERIC_ASSIGNMENT_RE = re.compile(
     """
 )
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]++)@([A-Za-z0-9-]++(?:\.[A-Za-z0-9-]++)+)"
 )
 _PRESERVED_GIT_EMAILS: frozenset[tuple[str, str]] = frozenset(
     {("git", "github.com"), ("git", "gitlab.com"), ("git", "bitbucket.org")}
@@ -101,7 +104,7 @@ _SECRET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (_SLACK_TOKEN_RE, _redacted("SLACK_TOKEN")),
     (_JWT_RE, _redacted("JWT")),
     (_BEARER_RE, rf"\1 {_redacted('BEARER_TOKEN')}"),
-    (_URL_PASSWORD_RE, rf"\1{_redacted('URL_PASSWORD')}\3"),
+    (_URL_PASSWORD_RE, rf"\1{_redacted('URL_PASSWORD')}@"),
     (_QUERY_SECRET_RE, rf"\1{_redacted('QUERY_SECRET')}"),
 )
 

@@ -26,9 +26,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import dispose_db, get_session_factory
 from app.models import Incident, IncidentStatus, Repository
-from app.pipeline.orchestrator import SandboxRunner, run_incident
+from app.pipeline.orchestrator import (
+    SandboxRunner,
+    SandboxUnavailableError,
+    run_incident,
+)
 from app.security import scrub_text
 from app.services.repository import RepositoryError, shallow_clone
+from app.services.sandbox import UnavailableSandboxRunner, create_sandbox_runner
 from app.services.telemetry import configure_json_logging, log_event
 from app.settings import Settings, get_settings
 
@@ -241,6 +246,11 @@ async def process_incident(ctx: dict[str, Any] | None, incident_id: str) -> dict
     factory: SessionFactory = context.get("session_factory") or get_session_factory()
     sandbox_runner: SandboxRunner | None = context.get("sandbox_runner")
     router = context.get("llm_router")
+    if sandbox_runner is None:
+        try:
+            sandbox_runner = create_sandbox_runner(settings)
+        except SandboxUnavailableError as exc:
+            sandbox_runner = UnavailableSandboxRunner(str(exc))
 
     try:
         uid = UUID(str(incident_id))

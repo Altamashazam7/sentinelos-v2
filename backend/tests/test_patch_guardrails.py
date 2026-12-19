@@ -682,6 +682,53 @@ async def test_orchestrator_full_pipeline_persists_timeline_and_awaits_approval(
     assert attempt.test_sha256 == sandbox_request.test_sha256
 
 
+async def test_orchestrator_persists_sandbox_output_truncated_with_shared_helper(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(monkeypatch, MAX_PATCH_RETRIES="0")
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+    huge_stdout = ("A" * 120_000) + "\nghp_" + ("B" * 36) + "\n" + ("Z" * 120_000)
+    huge_stderr = "E" * 120_000
+    runner = FakeSandboxRunner(
+        [
+            SandboxRunResult(
+                red_before_pass=True,
+                green_after_pass=True,
+                existing_tests_pass=True,
+                stdout=huge_stdout,
+                stderr=huge_stderr,
+                duration_sec=1.0,
+                provider="docker",
+            )
+        ]
+    )
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=FakeRouter([_hypothesis(), _proposal()]),  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.AWAITING_APPROVAL
+    attempts = await _fetch_patch_attempts(session_factory, incident_id)
+    assert len(attempts) == 1
+    stored_stdout = attempts[0].sandbox_stdout or ""
+    stored_stderr = attempts[0].sandbox_stderr or ""
+    assert len(stored_stdout.encode("utf-8")) <= 65_536
+    assert len(stored_stderr.encode("utf-8")) <= 65_536
+    assert "[truncated " in stored_stdout
+    assert "[truncated " in stored_stderr
+    assert "ghp_" not in stored_stdout
+    assert stored_stdout.startswith("A" * 100)
+    assert stored_stdout.endswith("Z" * 100)
+
+
 async def test_orchestrator_retries_with_exact_sandbox_stderr_feedback(
     checkout: Path,
     session_factory: async_sessionmaker[AsyncSession],
