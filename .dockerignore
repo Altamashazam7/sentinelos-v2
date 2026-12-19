@@ -1,0 +1,26 @@
+# Keep Docker build contexts lean and secret-free.
+.git
+.github
+.env
+.env.*
+!.env.example
+
+frontend
+eval
+demo-repo
+*.md
+opencode.jsonc
+
+backend/.venv
+backend/.pytest_cache
+backend/.ruff_cache
+backend/.mypy_cache
+backend/__pycache__
+**/__pycache__
+**/*.py[cod]
+backend/tests
+backend/repos
+backend/*.db
+backend/*.db-*
+backend/*.sqlite
+backend/*.sqlite3
