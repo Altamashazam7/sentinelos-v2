@@ -67,6 +67,39 @@ export function formatDateTime(iso: string | null | undefined): string {
   return date.toLocaleString();
 }
 
+export function formatTimeOfDay(iso: string | null | undefined): string {
+  if (!iso) {
+    return '—';
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  return date.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function formatDeltaMs(milliseconds: number | null | undefined): string {
+  if (milliseconds === null || milliseconds === undefined || Number.isNaN(milliseconds)) {
+    return '—';
+  }
+  if (milliseconds < 0) {
+    return '—';
+  }
+  if (milliseconds < 1000) {
+    return `${Math.round(milliseconds)}ms`;
+  }
+  if (milliseconds < 60_000) {
+    return `${(milliseconds / 1000).toFixed(milliseconds < 10_000 ? 2 : 1)}s`;
+  }
+  const minutes = Math.floor(milliseconds / 60_000);
+  const seconds = Math.round((milliseconds % 60_000) / 1000);
+  return `${minutes}m ${seconds}s`;
+}
+
 export function formatConfidence(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) {
     return '—';
@@ -90,17 +123,15 @@ export function statusBadgeClass(status: IncidentStatus): string {
     case 'pr_opened':
       return 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200';
     case 'awaiting_approval':
+    case 'queued':
       return 'border-amber-400/40 bg-amber-500/15 text-amber-200';
     case 'blocked':
-      return 'border-orange-400/40 bg-orange-500/15 text-orange-200';
     case 'failed':
       return 'border-rose-400/40 bg-rose-500/15 text-rose-200';
     case 'triaged':
       return 'border-cyan-400/40 bg-cyan-500/15 text-cyan-200';
     case 'applying':
       return 'border-violet-400/40 bg-violet-500/15 text-violet-200';
-    case 'queued':
-      return 'border-slate-500/40 bg-slate-500/15 text-slate-200';
     default:
       return 'border-sky-400/40 bg-sky-500/15 text-sky-200';
   }

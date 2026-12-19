@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, buildWsReplayUrl, getErrorMessage } from '../api/client';
-import { formatDateTime, statusBadgeClass, statusLabel } from '../lib/format';
+import {
+  formatDateTime,
+  formatDeltaMs,
+  statusBadgeClass,
+  statusLabel,
+} from '../lib/format';
 import type {
   IncidentDetail,
   IncidentStatus,
@@ -27,13 +32,28 @@ const PHASE_LABEL: Record<StreamPhase, string> = {
 };
 
 const PHASE_CLASS: Record<StreamPhase, string> = {
-  connecting: 'border-slate-500/40 bg-slate-500/15 text-slate-200',
+  connecting: 'border-slate-600/60 bg-slate-800/60 text-slate-200',
   live: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
   reconnecting: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
   completed: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
-  blocked: 'border-orange-400/40 bg-orange-500/15 text-orange-200',
+  blocked: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
   unavailable: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
 };
+
+function eventMarkerClass(eventType: TimelineEventOut['event_type']): string {
+  switch (eventType) {
+    case 'error':
+      return 'border-rose-200/70 bg-rose-400';
+    case 'warning':
+      return 'border-amber-200/70 bg-amber-300';
+    case 'approval':
+      return 'border-emerald-200/70 bg-emerald-300';
+    case 'stage_result':
+      return 'border-sky-200/70 bg-sky-300';
+    default:
+      return 'border-slate-500 bg-slate-500';
+  }
+}
 
 function sortEvents(events: TimelineEventOut[]): TimelineEventOut[] {
   return [...events].sort((left, right) => {
@@ -81,6 +101,7 @@ interface ReplayTimelineProps {
   incidentId: string;
   initialEvents: TimelineEventOut[];
   incidentStatus: IncidentStatus;
+  incidentCreatedAt: string;
   onDetail: (detail: IncidentDetail) => void;
 }
 
@@ -88,6 +109,7 @@ export function ReplayTimeline({
   incidentId,
   initialEvents,
   incidentStatus,
+  incidentCreatedAt,
   onDetail,
 }: ReplayTimelineProps) {
   const [events, setEvents] = useState<TimelineEventOut[]>(() => sortEvents(initialEvents));
@@ -361,11 +383,14 @@ export function ReplayTimeline({
       <div className="panel-header">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="panel-title">Replay Timeline</h2>
+            <h2 className="panel-title">Live Attributed Timeline</h2>
             <span
               className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${PHASE_CLASS[phase]}`}
             >
               {PHASE_LABEL[phase]}
+            </span>
+            <span className="inline-flex rounded-md border border-slate-700/80 bg-slate-900/60 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-300">
+              {events.length} event{events.length === 1 ? '' : 's'}
             </span>
             {fallbackActive ? (
               <span className="inline-flex rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-200">
@@ -382,15 +407,15 @@ export function ReplayTimeline({
         </button>
       </div>
 
-      <div className="p-5">
-        <div className="mb-4 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-          <span>Current incident status:</span>
+      <div className="p-4 sm:p-5">
+        <div className="mb-4 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-500">
+          <span className="uppercase tracking-[0.14em]">Current incident status:</span>
           <span
             className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(incidentStatus)}`}
           >
             {statusLabel(incidentStatus)}
           </span>
-          <span className="text-slate-600">·</span>
+          <span className="text-slate-700">·</span>
           <span>
             Ticket auth only (<code className="font-mono">?ticket=…</code>); raw tokens are never
             placed in the WebSocket URL.
@@ -398,21 +423,23 @@ export function ReplayTimeline({
         </div>
 
         {phase === 'completed' ? (
-          <div className="mb-4 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-4 py-3 text-sm text-emerald-200">
-            <span className="font-semibold">COMPLETED</span> — persisted timeline replay finished
-            with a clean stream end.
+          <div className="mb-4 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-4 py-3 text-sm text-emerald-200 shadow-glow-emerald">
+            <span className="font-mono text-[11px] font-semibold tracking-wider">COMPLETED</span> —
+            persisted timeline replay finished with a clean stream end.
           </div>
         ) : null}
         {phase === 'blocked' ? (
-          <div className="mb-4 rounded-lg border border-orange-500/30 bg-orange-950/25 px-4 py-3 text-sm text-orange-200">
-            <span className="font-semibold">BLOCKED</span> — this incident stopped in a blocked or
-            failed state; the timeline shows persisted diagnostic evidence.
+          <div className="mb-4 rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-200 shadow-glow-rose">
+            <span className="font-mono text-[11px] font-semibold tracking-wider">BLOCKED</span> —
+            this incident stopped in a blocked or failed state; the timeline shows persisted
+            diagnostic evidence.
           </div>
         ) : null}
         {phase === 'unavailable' ? (
           <div className="mb-4 rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-200">
-            <span className="font-semibold">UNAVAILABLE</span> — live WebSocket replay or ticket
-            issuance is unavailable right now; REST polling keeps persisted events fresh.
+            <span className="font-mono text-[11px] font-semibold tracking-wider">UNAVAILABLE</span> —
+            live WebSocket replay or ticket issuance is unavailable right now; REST polling keeps
+            persisted events fresh.
           </div>
         ) : null}
 
@@ -421,38 +448,63 @@ export function ReplayTimeline({
             No timeline events persisted yet.
           </p>
         ) : (
-          <ol className="relative space-y-3 border-l border-slate-800 pl-5">
-            {events.map((event) => (
-              <li key={event.id} className="relative">
-                <span className="absolute -left-[1.55rem] top-2 h-2.5 w-2.5 rounded-full border border-slate-600 bg-sky-400" />
-                <div className="rounded-lg border border-slate-800/80 bg-ink-950/50 px-4 py-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-md border border-slate-600/60 bg-slate-800/60 px-2 py-0.5 font-mono text-[11px] text-slate-200">
-                      {event.stage}
-                    </span>
-                    <span
-                      className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${eventTypeClass(event.event_type)}`}
-                    >
-                      {event.event_type}
-                    </span>
-                    <span className="text-[11px] text-slate-500">
-                      {event.actor} · {formatDateTime(event.created_at)}
-                    </span>
+          <ol className="relative space-y-3 border-l border-slate-800/90 pl-5">
+            {events.map((event, index) => {
+              const previous = index > 0 ? events[index - 1] : null;
+              const baseIso = previous?.created_at ?? incidentCreatedAt;
+              const baseMs = Date.parse(baseIso);
+              const eventMs = Date.parse(event.created_at);
+              const deltaMs =
+                Number.isNaN(baseMs) || Number.isNaN(eventMs) ? null : eventMs - baseMs;
+              const deltaText = deltaMs === null ? '—' : `+${formatDeltaMs(deltaMs)}`;
+              return (
+                <li key={event.id} className="relative">
+                  <span
+                    className={`absolute -left-[1.68rem] top-3.5 h-2.5 w-2.5 rounded-full border ${eventMarkerClass(event.event_type)}`}
+                    aria-hidden="true"
+                  />
+                  <div className="rounded-xl border border-slate-800/80 bg-ink-950/55 px-4 py-3 shadow-hairline">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-md border border-slate-700/80 bg-slate-900/70 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-200">
+                        {event.stage}
+                      </span>
+                      <span
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide ${eventTypeClass(event.event_type)}`}
+                      >
+                        {event.event_type.replace(/_/g, ' ')}
+                      </span>
+                      <span
+                        className="rounded-md border border-slate-800 bg-slate-950/60 px-2 py-0.5 font-mono text-[10px] text-slate-400"
+                        title={
+                          index === 0
+                            ? 'Elapsed time since the incident was created'
+                            : 'Elapsed time since the previous persisted event'
+                        }
+                      >
+                        Δ {deltaText}
+                      </span>
+                      <span className="ml-auto font-mono text-[10px] text-slate-500">
+                        <span className="text-slate-400">{event.actor}</span> ·{' '}
+                        <span title={formatDateTime(event.created_at)}>
+                          {formatDateTime(event.created_at)}
+                        </span>
+                      </span>
+                    </div>
+                    <p className="mt-2 break-words text-sm text-slate-100">{event.message}</p>
+                    {event.payload_json && Object.keys(event.payload_json).length > 0 ? (
+                      <details className="mt-2">
+                        <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-[0.12em] text-slate-500 hover:text-slate-200">
+                          Event payload
+                        </summary>
+                        <pre className="mt-2 max-h-64 overflow-auto rounded-md border border-slate-800 bg-black/50 p-3 font-mono text-[11px] leading-5 text-slate-300">
+                          {JSON.stringify(event.payload_json, null, 2)}
+                        </pre>
+                      </details>
+                    ) : null}
                   </div>
-                  <p className="mt-2 break-words text-sm text-slate-100">{event.message}</p>
-                  {event.payload_json && Object.keys(event.payload_json).length > 0 ? (
-                    <details className="mt-2">
-                      <summary className="cursor-pointer text-xs text-slate-400 hover:text-slate-200">
-                        Event payload
-                      </summary>
-                      <pre className="mt-2 max-h-64 overflow-auto rounded-md border border-slate-800 bg-black/40 p-3 font-mono text-[11px] leading-5 text-slate-300">
-                        {JSON.stringify(event.payload_json, null, 2)}
-                      </pre>
-                    </details>
-                  ) : null}
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ol>
         )}
       </div>

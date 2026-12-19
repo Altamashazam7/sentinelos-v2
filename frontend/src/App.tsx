@@ -101,7 +101,7 @@ export function App() {
 
   return (
     <div className="flex min-h-screen flex-col">
-      <header className="border-b border-slate-800/80 bg-ink-950/90 backdrop-blur">
+      <header className="sticky top-0 z-40 border-b border-slate-800/70 bg-ink-950/80 backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 lg:px-8">
           <div className="flex items-center gap-5">
             <a
@@ -109,20 +109,23 @@ export function App() {
               className="flex items-center gap-2.5 text-slate-50"
               onClick={(event) => handleLink(event, '/')}
             >
-              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-sky-400/40 bg-sky-500/15 font-mono text-sm font-bold text-sky-200">
-                S
+              <span className="brand-mark">S</span>
+              <span className="flex flex-col leading-none">
+                <span className="text-sm font-semibold uppercase tracking-[0.22em]">SentinelOS</span>
+                <span className="mt-1 font-mono text-[9px] uppercase tracking-[0.16em] text-slate-500">
+                  Reliability Command Center
+                </span>
               </span>
-              <span className="text-sm font-semibold uppercase tracking-[0.2em]">SentinelOS</span>
             </a>
             <nav className="flex items-center gap-1" aria-label="Primary">
               <a
                 href="/"
                 onClick={(event) => handleLink(event, '/')}
                 aria-current={route.name === 'dashboard' ? 'page' : undefined}
-                className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                className={`rounded-lg border px-3 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] transition-colors ${
                   route.name === 'dashboard'
-                    ? 'bg-slate-800/80 text-slate-50'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
+                    ? 'border-sky-400/30 bg-sky-500/10 text-sky-100 shadow-glow-sky'
+                    : 'border-transparent text-slate-400 hover:border-slate-700/70 hover:bg-slate-900/60 hover:text-slate-100'
                 }`}
               >
                 Dashboard
@@ -131,10 +134,10 @@ export function App() {
                 href="/settings"
                 onClick={(event) => handleLink(event, '/settings')}
                 aria-current={route.name === 'settings' ? 'page' : undefined}
-                className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                className={`rounded-lg border px-3 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] transition-colors ${
                   route.name === 'settings'
-                    ? 'bg-slate-800/80 text-slate-50'
-                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-100'
+                    ? 'border-sky-400/30 bg-sky-500/10 text-sky-100 shadow-glow-sky'
+                    : 'border-transparent text-slate-400 hover:border-slate-700/70 hover:bg-slate-900/60 hover:text-slate-100'
                 }`}
               >
                 Settings
@@ -207,7 +210,7 @@ export function App() {
         ) : null}
       </main>
 
-      <footer className="border-t border-slate-800/70 px-4 py-4 text-center text-[11px] text-slate-600 sm:px-6 lg:px-8">
+      <footer className="border-t border-slate-800/70 px-4 py-4 text-center font-mono text-[10px] uppercase tracking-[0.12em] text-slate-600 sm:px-6 lg:px-8">
         SentinelOS · investigation is read-only · patches are sandbox-verified and
         approval-gated · PRs are never auto-merged
       </footer>

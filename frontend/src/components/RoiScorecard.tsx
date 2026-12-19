@@ -8,16 +8,27 @@ interface MetricCardProps {
   value: string;
   detail: string;
   accent?: string;
+  glow?: string;
 }
 
-function MetricCard({ label, value, detail, accent = 'text-slate-100' }: MetricCardProps) {
+function MetricCard({
+  label,
+  value,
+  detail,
+  accent = 'text-slate-100',
+  glow = 'border-slate-800/90',
+}: MetricCardProps) {
   return (
-    <div className="rounded-lg border border-slate-800/80 bg-ink-950/50 p-4">
-      <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+    <div
+      className={`rounded-xl border bg-ink-950/50 p-4 transition-colors hover:bg-slate-900/40 ${glow}`}
+    >
+      <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">
         {label}
       </p>
-      <p className={`mt-2 text-2xl font-semibold tabular-nums tracking-tight ${accent}`}>{value}</p>
-      <p className="mt-1 text-xs text-slate-500">{detail}</p>
+      <p className={`mt-2 font-mono text-2xl font-semibold tabular-nums tracking-tight ${accent}`}>
+        {value}
+      </p>
+      <p className="mt-1 text-[11px] leading-4 text-slate-500">{detail}</p>
     </div>
   );
 }
@@ -54,9 +65,11 @@ export function RoiScorecard() {
     <section className="panel" aria-label="ROI scorecard">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">ROI Scorecard</h2>
+          <p className="mono-label">Proof of Value</p>
+          <h2 className="panel-title mt-1">ROI Scorecard</h2>
           <p className="mt-1 text-xs text-slate-500">
-            Live org-scoped aggregates from <code className="font-mono">GET /incidents/stats</code>
+            Live org-scoped aggregates from{' '}
+            <code className="font-mono text-slate-400">GET /incidents/stats</code>
           </p>
         </div>
         <button type="button" className="btn btn-ghost text-xs" onClick={() => void load()}>
@@ -64,9 +77,9 @@ export function RoiScorecard() {
         </button>
       </div>
 
-      <div className="p-5">
+      <div className="p-4 sm:p-5">
         {error ? (
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200 shadow-glow-rose">
             <span>Could not load stats: {error}</span>
             <button type="button" className="btn btn-ghost py-1 text-xs" onClick={() => void load()}>
               Retry
@@ -78,13 +91,14 @@ export function RoiScorecard() {
           <MetricCard
             label="Incidents"
             value={hasStats ? stats.total_incidents.toLocaleString() : loading ? '…' : '—'}
-            detail="All incident rows in this org"
+            detail="All persisted incidents in this org"
           />
           <MetricCard
             label="Verified PRs"
             value={hasStats ? stats.verified_prs_opened.toLocaleString() : loading ? '…' : '—'}
-            detail="PRs opened after red→green validation"
+            detail="Opened after red→green validation"
             accent="text-emerald-300"
+            glow="border-emerald-400/25 shadow-glow-emerald"
           />
           <MetricCard
             label="Merged / Rejected"
@@ -96,6 +110,7 @@ export function RoiScorecard() {
             value={acceptance}
             detail="Merged share of decided PRs"
             accent="text-sky-300"
+            glow="border-sky-400/25"
           />
           <MetricCard
             label="Median time to PR"
@@ -107,14 +122,15 @@ export function RoiScorecard() {
             value={avgCost}
             detail="LLM spend recorded per incident"
             accent="text-amber-200"
+            glow="border-amber-400/25"
           />
         </div>
 
         {!loading && hasStats && stats.total_incidents === 0 ? (
-          <p className="mt-4 rounded-lg border border-slate-800 bg-ink-950/40 px-4 py-3 text-xs text-slate-400">
+          <p className="mt-4 rounded-xl border border-slate-800/90 bg-ink-950/40 px-4 py-3 text-xs text-slate-400">
             No incidents recorded yet. Connect GitHub Actions or Sentry webhooks, or create an
-            incident via <code className="font-mono">POST /incidents</code> — real metrics will
-            appear here.
+            incident via <code className="font-mono text-slate-300">POST /incidents</code> — real
+            metrics appear here once a workflow runs.
           </p>
         ) : null}
       </div>

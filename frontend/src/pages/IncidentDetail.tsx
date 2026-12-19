@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState, type MouseEvent } from 'react';
 import { api, getErrorMessage } from '../api/client';
 import { ApprovalPanel } from '../components/ApprovalPanel';
+import { BrandHero } from '../components/BrandHero';
 import { DiffEvidenceView } from '../components/DiffEvidenceView';
+import { EvidenceConvergence } from '../components/EvidenceConvergence';
 import { ReplayTimeline } from '../components/ReplayTimeline';
+import { StageRibbon } from '../components/StageRibbon';
 import {
   formatAge,
   formatConfidence,
@@ -21,9 +24,17 @@ interface IncidentDetailPageProps {
   incidentId: string;
 }
 
-function rootCauseSummary(incident: IncidentDetail): string | null {
-  const value = incident.root_cause_json?.summary;
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+function confidenceTextClass(confidence: number | null): string {
+  if (confidence === null) {
+    return 'text-slate-100';
+  }
+  if (confidence >= 0.75) {
+    return 'text-emerald-300';
+  }
+  if (confidence >= 0.5) {
+    return 'text-amber-200';
+  }
+  return 'text-rose-200';
 }
 
 export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
@@ -92,7 +103,7 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
   if (error && !incident) {
     return (
       <div className="panel space-y-4 p-6">
-        <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
+        <div className="rounded-xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-sm text-rose-200">
           Could not load incident: {error}
         </div>
         <div className="flex flex-wrap gap-2">
@@ -111,12 +122,11 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
     return null;
   }
 
-  const summary = rootCauseSummary(incident);
   const repoLabel = repoName ?? (incident.repo_id ? shortId(incident.repo_id, 12) : '—');
 
   return (
     <div className="space-y-6">
-      <div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <a
           href="/"
           className="text-xs font-medium text-slate-400 hover:text-sky-300"
@@ -124,31 +134,32 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
         >
           ← Back to dashboard
         </a>
+        <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-slate-600">
+          Incident command center
+        </span>
       </div>
 
-      <section className="panel">
+      <BrandHero>
+        <p className="max-w-2xl text-sm leading-6 text-slate-400">
+          Persisted evidence, sandbox verification, and the human release gate for this incident —
+          streamed live from the pipeline and never fabricated.
+        </p>
+      </BrandHero>
+
+      <section className="panel" aria-label="Incident overview">
         <div className="panel-header">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${statusBadgeClass(incident.status)}`}
-              >
-                {statusLabel(incident.status)}
-              </span>
-              <span
-                className={`inline-flex rounded-md border px-2 py-0.5 text-[11px] font-medium ${sourceBadgeClass(incident.source)}`}
-              >
-                {sourceLabel(incident.source)}
-              </span>
-              <span className="font-mono text-[11px] text-slate-500">{incident.id}</span>
-            </div>
-            <h1 className="mt-2 break-words text-2xl font-semibold tracking-tight text-slate-50">
-              {incident.title}
-            </h1>
-            <p className="mt-1 text-xs text-slate-400">
-              Repo <span className="font-mono text-slate-300">{repoLabel}</span> · created{' '}
-              {formatAge(incident.created_at)} · updated {formatAge(incident.updated_at)}
-            </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${statusBadgeClass(incident.status)}`}
+            >
+              {statusLabel(incident.status)}
+            </span>
+            <span
+              className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium ${sourceBadgeClass(incident.source)}`}
+            >
+              {sourceLabel(incident.source)}
+            </span>
+            <span className="font-mono text-[11px] text-slate-500">{incident.id}</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {incident.pr_url ? (
@@ -171,57 +182,66 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
           </div>
         </div>
 
-        <div className="space-y-4 p-5">
+        <div className="space-y-4 p-4 sm:p-5">
+          <div>
+            <h2 className="break-words text-2xl font-semibold tracking-tight text-slate-50">
+              {incident.title}
+            </h2>
+            <p className="mt-1.5 text-xs text-slate-400">
+              Repo <span className="font-mono text-slate-200">{repoLabel}</span> · created{' '}
+              {formatAge(incident.created_at)} · updated {formatAge(incident.updated_at)}
+            </p>
+          </div>
+
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-            <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
-              <p className="text-[11px] uppercase tracking-wider text-slate-500">Confidence</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-slate-100">
+            <div className="rounded-xl border border-slate-800/90 bg-ink-950/50 p-3.5">
+              <p className="mono-label">Confidence</p>
+              <p
+                className={`mt-1.5 font-mono text-2xl font-semibold tabular-nums tracking-tight ${confidenceTextClass(incident.confidence)}`}
+              >
                 {formatConfidence(incident.confidence)}
               </p>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
-              <p className="text-[11px] uppercase tracking-wider text-slate-500">LLM cost</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-slate-100">
+            <div className="rounded-xl border border-slate-800/90 bg-ink-950/50 p-3.5">
+              <p className="mono-label">LLM cost</p>
+              <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums tracking-tight text-amber-200">
                 {formatUsd(incident.llm_cost_usd)}
               </p>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
-              <p className="text-[11px] uppercase tracking-wider text-slate-500">Duration</p>
-              <p className="mt-1 text-xl font-semibold tabular-nums text-slate-100">
+            <div className="rounded-xl border border-slate-800/90 bg-ink-950/50 p-3.5">
+              <p className="mono-label">Duration</p>
+              <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums tracking-tight text-slate-100">
                 {incident.duration_ms !== null ? formatDuration(incident.duration_ms / 1000) : '—'}
               </p>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-3">
-              <p className="text-[11px] uppercase tracking-wider text-slate-500">Severity</p>
-              <p className="mt-1 text-xl font-semibold text-slate-100">
+            <div className="rounded-xl border border-slate-800/90 bg-ink-950/50 p-3.5">
+              <p className="mono-label">Severity</p>
+              <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight text-slate-100">
                 {incident.severity || '—'}
               </p>
             </div>
           </div>
 
-          {summary ? (
-            <div className="rounded-lg border border-slate-800 bg-ink-950/50 p-4">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                Root cause summary
-              </p>
-              <p className="mt-1.5 whitespace-pre-wrap text-sm leading-6 text-slate-200">
-                {summary}
-              </p>
-            </div>
-          ) : null}
-
           {incident.error_message ? (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-200">
-              <span className="font-semibold">Pipeline error:</span> {incident.error_message}
+            <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-200 shadow-glow-rose">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-rose-300">
+                Pipeline error
+              </span>
+              <span className="ml-2">{incident.error_message}</span>
             </div>
           ) : null}
         </div>
       </section>
 
+      <StageRibbon incident={incident} />
+
+      <EvidenceConvergence incident={incident} />
+
       <ReplayTimeline
         incidentId={incident.id}
         initialEvents={incident.timeline}
         incidentStatus={incident.status}
+        incidentCreatedAt={incident.created_at}
         onDetail={handleDetail}
       />
 
