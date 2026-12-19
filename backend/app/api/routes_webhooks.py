@@ -45,6 +45,7 @@ from app.security import (
     verify_hmac_signature,
     verify_stripe_signature,
 )
+from app.services.billing import PLAN_DEFINITIONS
 from app.services.github_app import sync_pull_request_feedback
 from app.settings import Settings, get_settings
 from app.worker import enqueue_incident as default_enqueue_incident
@@ -60,10 +61,12 @@ MAX_STACK_TRACE_CHARS = 16_000
 MAX_REASON_CHARS = 2_000
 
 PLAN_MONTHLY_RUN_LIMITS: dict[Plan, int] = {
-    Plan.FREE: 10,
-    Plan.TEAM: 40,
-    Plan.GROWTH: 150,
-    Plan.ENTERPRISE: 1000,
+    plan: (
+        definition.included_runs
+        if definition.included_runs is not None
+        else 1000  # Enterprise default unless metadata overrides monthly_run_limit.
+    )
+    for plan, definition in PLAN_DEFINITIONS.items()
 }
 _STRIPE_SUBSCRIPTION_EVENTS: frozenset[str] = frozenset(
     {
@@ -1016,13 +1019,30 @@ async def stripe_webhook(request: Request, db: DbSession) -> WebhookAccepted:
     plan = _resolve_stripe_plan(event_type, obj, settings)
     metadata = _stripe_metadata(obj, payload)
     limit = _stripe_monthly_limit(plan, metadata)
-    organization.plan = plan.value
-    organization.monthly_run_limit = limit
     customer = obj.get("customer") or payload.get("customer")
     if isinstance(customer, dict):
         customer = customer.get("id")
-    if isinstance(customer, str) and customer.strip():
-        organization.stripe_customer_id = customer.strip()[:255]
+    customer_id = customer.strip()[:255] if isinstance(customer, str) and customer.strip() else None
+
+    # Idempotent plan sync: replaying the same Stripe event (or an older event
+    # describing the already-applied state) is a no-op with no duplicate write.
+    already_synced = (
+        organization.plan == plan.value
+        and organization.monthly_run_limit == limit
+        and (customer_id is None or organization.stripe_customer_id == customer_id)
+    )
+    if already_synced:
+        return WebhookAccepted(
+            status="duplicate",
+            detail=(
+                f"Organization plan already synced to {plan.value} (monthly_run_limit={limit})"
+            ),
+        )
+
+    organization.plan = plan.value
+    organization.monthly_run_limit = limit
+    if customer_id is not None:
+        organization.stripe_customer_id = customer_id
     await db.commit()
     return WebhookAccepted(
         status="updated",

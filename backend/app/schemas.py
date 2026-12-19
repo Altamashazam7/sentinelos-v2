@@ -72,10 +72,27 @@ class OrganizationOut(APIModel):
 
 
 class OrganizationSettingsUpdate(APIModel):
-    """Admin-only mutable organization settings."""
+    """Admin-only mutable non-billing organization settings.
 
+    Any attempt to mutate billing-owned fields (``plan``, ``monthly_run_limit``,
+    ``stripe_customer_id``) is rejected by strict ``extra='forbid'`` validation.
+    """
+
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=255)
     zero_prompt_logging: bool | None = None
     max_concurrent_sandboxes: int | None = Field(default=None, ge=1, le=20)
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("name must not be blank")
+        return cleaned
 
 
 class MembershipOut(APIModel):
@@ -324,6 +341,24 @@ class WebhookAccepted(APIModel):
 # ---------------------------------------------------------------------------
 # Billing / usage / API keys
 # ---------------------------------------------------------------------------
+class BillingUsageOut(APIModel):
+    """Org-scoped monthly usage, quota remaining and estimated overage."""
+
+    plan: Plan
+    billing_period: str
+    runs_used: int
+    monthly_run_limit: int
+    remaining_runs: int
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    llm_cost_usd: float
+    included_runs: int | None = None
+    overage_runs: int = 0
+    overage_usd_per_run: float = 0.0
+    estimated_overage_usd: float = 0.0
+
+
 class UsageLedgerOut(APIModel):
     id: UUID
     org_id: UUID
@@ -350,8 +385,18 @@ class RepoMemoryOut(APIModel):
 
 
 class ApiKeyCreate(APIModel):
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
     name: str = Field(min_length=1, max_length=128)
     role: Role = Role.VIEWER
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("name must not be blank")
+        return cleaned
 
 
 class ApiKeyOut(APIModel):

@@ -60,6 +60,7 @@ from app.security import (
     scrub_payload,
     scrub_text,
 )
+from app.services.billing import QuotaExceededError, enforce_monthly_quota
 from app.services.github_app import GitHubAppClient
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import query_similar_memories
@@ -94,6 +95,24 @@ def _llm_router(request: Request) -> LLMRouter:
     return injected if injected is not None else LLMRouter()
 
 
+def _quota_http_error(exc: QuotaExceededError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_402_PAYMENT_REQUIRED,
+        detail=f"QUOTA_EXCEEDED: {scrub_text(str(exc))[:500]}",
+    )
+
+
+async def _enforce_request_quota(
+    request: Request,
+    db: AsyncSession,
+    org: Organization,
+) -> None:
+    try:
+        await enforce_monthly_quota(db, org, settings=_app_settings(request))
+    except QuotaExceededError as exc:
+        raise _quota_http_error(exc) from exc
+
+
 async def _find_incident(db: AsyncSession, incident_id: UUID, org_id: UUID) -> Incident:
     stmt = select(Incident).where(Incident.id == incident_id, Incident.org_id == org_id)
     incident = (await db.execute(stmt)).scalar_one_or_none()
@@ -125,6 +144,11 @@ async def create_incident(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"external_id is required for source '{payload.source.value}'",
         )
+
+    org = await db.get(Organization, principal.org_id)
+    if org is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+    await _enforce_request_quota(request, db, org)
 
     if payload.repo_id is not None:
         repo_stmt = select(Repository).where(
@@ -246,6 +270,7 @@ async def analyze_incident(
     ).scalar_one_or_none()
     if org is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+    await _enforce_request_quota(request, db, org)
 
     repository: Repository | None = None
     if payload.repo_id is not None:

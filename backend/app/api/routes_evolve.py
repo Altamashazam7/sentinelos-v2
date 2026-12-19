@@ -13,7 +13,8 @@ from app.db import get_db
 from app.models import Organization, Repository
 from app.pipeline.evolve import evolve_repository
 from app.schemas import EvolveReport, EvolveRequest
-from app.security import Principal, require_viewer, scrub_text
+from app.security import Principal, require_approver, scrub_text
+from app.services.billing import QuotaExceededError, enforce_monthly_quota
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.repository import RepositoryError
 from app.settings import Settings, get_settings
@@ -21,7 +22,7 @@ from app.settings import Settings, get_settings
 router = APIRouter(tags=["evolve"])
 
 DbSession = Annotated[AsyncSession, Depends(get_db)]
-ViewerPrincipal = Annotated[Principal, Depends(require_viewer)]
+ApproverPrincipal = Annotated[Principal, Depends(require_approver)]
 
 
 def _app_settings(request: Request) -> Settings:
@@ -53,7 +54,7 @@ async def evolve_incident(
     payload: EvolveRequest,
     request: Request,
     db: DbSession,
-    principal: ViewerPrincipal,
+    principal: ApproverPrincipal,
 ) -> EvolveReport:
     """Analyze repository inventory, Git churn and incident memory via LLM."""
 
@@ -62,6 +63,15 @@ async def evolve_incident(
     ).scalar_one_or_none()
     if org is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
+
+    settings = _app_settings(request)
+    try:
+        await enforce_monthly_quota(db, org, settings=settings)
+    except QuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=f"QUOTA_EXCEEDED: {scrub_text(str(exc))[:500]}",
+        ) from exc
 
     repository = (
         await db.execute(
@@ -77,7 +87,6 @@ async def evolve_incident(
             detail="Repository not found for this organization",
         )
 
-    settings = _app_settings(request)
     repository_root = settings.sentinelos_repository_root
     injected_checkout = getattr(request.app.state, "evolve_checkout", None)
     if injected_checkout is not None:

@@ -52,6 +52,7 @@ from app.pipeline.stage_patch import (
 )
 from app.schemas import RootCauseHypothesis
 from app.security import scrub_payload, scrub_text
+from app.services.billing import QuotaExceededError, enforce_monthly_quota
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import MemoryMatch, query_similar_memories
 from app.services.output import truncate_output
@@ -394,6 +395,26 @@ async def _run_pipeline(
         # ---------------------------------------------------------------
         # Stage 2: diagnose (single LLM call + top-K repo memories)
         # ---------------------------------------------------------------
+        try:
+            await enforce_monthly_quota(session, org, settings=settings)
+        except QuotaExceededError as exc:
+            reason = f"Monthly quota exceeded before LLM dispatch: {exc}"
+            incident.error_message = scrub_text(reason)[:MAX_ERROR_MESSAGE_CHARS]
+            return await _block(
+                session,
+                incident,
+                stage="diagnose",
+                reason=reason,
+                started=started,
+                payload={
+                    "code": exc.code,
+                    "plan": exc.plan.value,
+                    "billing_period": exc.billing_period,
+                    "runs_used": exc.runs_used,
+                    "monthly_run_limit": exc.monthly_run_limit,
+                },
+            )
+
         await _transition(
             session,
             incident,

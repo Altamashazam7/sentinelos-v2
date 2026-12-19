@@ -30,6 +30,7 @@ from app.models import (
     Repository,
     TimelineEvent,
     TimelineEventType,
+    UsageLedger,
 )
 from app.pipeline.orchestrator import (
     IncidentRunResult,
@@ -1279,12 +1280,25 @@ async def test_organization_settings_view_and_zero_prompt_toggle(
                 language="python",
             )
         )
+        incident = Incident(
+            org_id=org.id,
+            source="manual",
+            title="This month incident",
+            status=IncidentStatus.QUEUED.value,
+        )
+        session.add(incident)
+        await session.flush()
         session.add(
-            Incident(
+            UsageLedger(
                 org_id=org.id,
-                source="manual",
-                title="This month incident",
-                status=IncidentStatus.QUEUED.value,
+                incident_id=incident.id,
+                event_type="llm_call",
+                provider="openai",
+                model="gpt-4o-mini",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=0.01,
+                billing_period=datetime.now(UTC).strftime("%Y-%m"),
             )
         )
         await session.commit()

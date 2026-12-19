@@ -9,6 +9,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
+from app.api.routes_api_keys import router as api_keys_router
+from app.api.routes_billing import router as billing_router
 from app.api.routes_evolve import router as evolve_router
 from app.api.routes_health import router as health_router
 from app.api.routes_incidents import router as incidents_router
@@ -67,6 +69,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health_router)
     application.include_router(incidents_router)
     application.include_router(organization_router)
+    application.include_router(billing_router)
+    application.include_router(api_keys_router)
     application.include_router(webhooks_router)
     application.include_router(evolve_router)
     application.include_router(ws_router)
