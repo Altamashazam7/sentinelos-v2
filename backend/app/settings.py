@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     llm_model: str = "ollama/qwen2.5-coder:7b"
     llm_fallback_models: Annotated[list[str], NoDecode] = []
     llm_api_key: SecretStr = SecretStr("")
+    llm_timeout_seconds: float = Field(default=60.0, gt=0, le=600)
 
     # --- Patch guardrails -------------------------------------------------------
     max_diff_files: int = Field(default=3, ge=1)

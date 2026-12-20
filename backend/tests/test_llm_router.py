@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import os
+import time
 from datetime import UTC, datetime
 from io import StringIO
 from typing import Any
@@ -39,9 +41,11 @@ from app.services.llm_router import (  # noqa: E402
     extract_response_content,
     extract_status_code,
     extract_token_usage,
+    is_response_format_rejection,
     is_transient_error,
     normalize_cost_usd,
     provider_for_model,
+    supports_temperature,
 )
 from app.services.telemetry import (  # noqa: E402
     LangfuseHttpHook,
@@ -524,6 +528,135 @@ async def test_complete_json_success_returns_validated_model_and_writes_ledger(
     assert generation["costDetails"] == {"total": pytest.approx(0.0135)}
 
 
+async def test_complete_json_passes_json_object_response_format_for_structured_tasks(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    settings = make_settings(monkeypatch, llm_model="gemini/gemini-2.0-flash")
+    completion = FakeCompletion(
+        [
+            make_response(valid_payload()),
+            make_response(valid_payload()),
+            make_response(valid_payload()),
+        ]
+    )
+    telemetry, _ = make_telemetry(settings)
+    router, _ = build_router(settings, session_factory, completion, telemetry)
+
+    for task in ("diagnose", "patch", "evolve"):
+        await router.complete_json(task, "system", "user evidence", Diagnosis, org)
+
+    assert len(completion.calls) == 3
+    for call in completion.calls:
+        assert call["response_format"] == {"type": "json_object"}
+        assert call["temperature"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini/gemini-3-pro-preview",
+        "gemini/gemini-3-flash-preview",
+        "gemini/gemini-4-pro",
+        "gemini/gemini-flash-latest",
+        "gemini/gemini-flash-lite-latest",
+    ],
+)
+async def test_gemini_3_and_latest_models_omit_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+    model: str,
+) -> None:
+    settings = make_settings(monkeypatch, llm_model=model)
+    completion = FakeCompletion([make_response(valid_payload())])
+    telemetry, _ = make_telemetry(settings)
+    router, _ = build_router(settings, session_factory, completion, telemetry)
+
+    result = await router.complete_json("diagnose", "system", "user", Diagnosis, org)
+
+    assert result.model == model
+    kwargs = completion.calls[0]
+    assert kwargs["response_format"] == {"type": "json_object"}
+    assert kwargs["timeout"] == 60.0
+    assert "temperature" not in kwargs
+
+
+def test_supports_temperature_only_skips_deprecated_gemini_models() -> None:
+    assert supports_temperature("gemini/gemini-2.0-flash") is True
+    assert supports_temperature("openai/gpt-4o-mini") is True
+    assert supports_temperature("gemini/gemini-3-pro-preview") is False
+    assert supports_temperature("gemini-3-flash-preview") is False
+    assert supports_temperature("gemini/gemini-4-ultra") is False
+    assert supports_temperature("gemini/gemini-flash-latest") is False
+    assert supports_temperature("gemini/gemini-flash-lite-latest") is False
+
+
+async def test_response_format_rejection_degrades_cleanly_without_json_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    settings = make_settings(monkeypatch, llm_model="openai/gpt-4o-mini")
+    rejection = StatusError("response_format json_object is not supported", 400)
+    completion = FakeCompletion(
+        [rejection, make_response(valid_payload()), make_response(valid_payload())]
+    )
+    telemetry, _ = make_telemetry(settings)
+    router, _ = build_router(settings, session_factory, completion, telemetry)
+
+    first = await router.complete_json("diagnose", "system", "user", Diagnosis, org)
+    second = await router.complete_json("diagnose", "system", "user", Diagnosis, org)
+
+    assert first.data == Diagnosis.model_validate(valid_payload())
+    assert second.data == Diagnosis.model_validate(valid_payload())
+    assert len(completion.calls) == 3
+    assert completion.calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in completion.calls[1]
+    assert completion.calls[1]["temperature"] == 0.0
+    assert "response_format" not in completion.calls[2]
+    assert is_response_format_rejection(rejection) is True
+
+
+async def test_stalled_acompletion_times_out_cleanly_with_bounded_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "0.05")
+    settings = make_settings(monkeypatch, llm_model="openai/gpt-4o-mini")
+    assert settings.llm_timeout_seconds == 0.05
+    calls: list[dict[str, Any]] = []
+
+    async def stalled_completion(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        await asyncio.sleep(10)
+        return make_response(valid_payload())
+
+    telemetry, _ = make_telemetry(settings)
+    router, _ = build_router(
+        settings,
+        session_factory,
+        stalled_completion,  # type: ignore[arg-type]
+        telemetry,
+        max_attempts_per_model=1,
+    )
+
+    started = time.perf_counter()
+    with pytest.raises(LLMUnavailableError) as exc_info:
+        await router.complete_json("diagnose", "system", "user", Diagnosis, org)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 1.0
+    assert len(calls) == 1
+    assert calls[0]["timeout"] == 0.05
+    assert calls[0]["response_format"] == {"type": "json_object"}
+    failure = exc_info.value.failures[0]
+    assert failure.error_type == "TimeoutError"
+    assert failure.attempts == 1
+
+
 async def test_complete_json_records_ledger_without_incident_and_forwards_llm_api_key(
     monkeypatch: pytest.MonkeyPatch,
     session_factory: async_sessionmaker[AsyncSession],
@@ -986,6 +1119,9 @@ async def test_json_repair_retry_passes_validation_error_and_succeeds(
     assert "confidence" in repair_instruction
     assert "less than or equal to 1" in repair_instruction
     assert "Return ONLY a corrected JSON object" in repair_instruction
+    assert "single valid JSON object" in repair_instruction
+    assert "\\n" in repair_instruction
+    assert '\\"' in repair_instruction
 
     rows = await ledger_rows(session_factory, org.id)
     assert len(rows) == 2

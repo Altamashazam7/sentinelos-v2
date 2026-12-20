@@ -90,6 +90,20 @@ _TRANSIENT_CLASS_NAME_HINTS: tuple[str, ...] = (
 
 _FENCED_JSON_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?\s*```$", re.DOTALL | re.IGNORECASE)
 
+# Gemini 3+/latest models deprecate temperature/top_p/top_k; omit sampling params there.
+GEMINI_TEMPERATURE_UNSUPPORTED_PREFIXES: tuple[str, ...] = ("gemini-3", "gemini-4")
+GEMINI_TEMPERATURE_UNSUPPORTED_MODELS: frozenset[str] = frozenset(
+    {"gemini-flash-latest", "gemini-flash-lite-latest"}
+)
+
+_RESPONSE_FORMAT_REJECTION_HINTS: tuple[str, ...] = (
+    "response_format",
+    "response format",
+    "json_object",
+    "json mode",
+    "json_mode",
+)
+
 
 # ===========================================================================
 # Typed errors
@@ -245,6 +259,37 @@ def provider_for_model(model: str) -> str:
     if lowered.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-", "text-embedding")):
         return "openai"
     return "unknown"
+
+
+def _normalized_model_name(model: str) -> str:
+    name = (model or "").strip().lower()
+    prefix, separator, rest = name.partition("/")
+    if separator and prefix in {"gemini", "google", "vertex_ai"}:
+        name = rest
+    if name.startswith("models/"):
+        name = name[len("models/") :]
+    return name
+
+
+def supports_temperature(model: str) -> bool:
+    """Return False for Gemini 3+/latest models where Google deprecates sampling params."""
+
+    name = _normalized_model_name(model)
+    if not name.startswith("gemini"):
+        return True
+    if name.startswith(GEMINI_TEMPERATURE_UNSUPPORTED_PREFIXES):
+        return False
+    return name not in GEMINI_TEMPERATURE_UNSUPPORTED_MODELS
+
+
+def is_response_format_rejection(exc: BaseException) -> bool:
+    """True when a provider/mock rejected ``response_format`` (JSON mode) specifically."""
+
+    status_code = extract_status_code(exc)
+    if status_code is not None and status_code not in {400, 404, 422}:
+        return False
+    text = str(exc).lower()
+    return any(hint in text for hint in _RESPONSE_FORMAT_REJECTION_HINTS)
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -473,7 +518,9 @@ def _build_repair_messages(
     repair_instruction = (
         "Your previous response did not satisfy the required JSON schema.\n"
         f"Validation error:\n{validation_error}\n\n"
-        "Return ONLY a corrected JSON object that strictly matches the schema. "
+        "Return ONLY a corrected JSON object as a single valid JSON object that strictly "
+        "matches the schema. Escape every newline inside string values as \\n and every "
+        'double quote inside string values as \\" (for example in unified diff content). '
         "Do not include markdown fences, commentary, or extra keys."
     )
     return [
@@ -506,7 +553,7 @@ class LLMRouter:
         max_attempts_per_model: int = 3,
         backoff_base_seconds: float = 0.5,
         backoff_max_seconds: float = 8.0,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float | None = None,
     ) -> None:
         if max_attempts_per_model < 1:
             raise ValueError("max_attempts_per_model must be >= 1")
@@ -514,7 +561,7 @@ class LLMRouter:
             raise ValueError("backoff_base_seconds must be >= 0")
         if backoff_max_seconds < 0:
             raise ValueError("backoff_max_seconds must be >= 0")
-        if timeout_seconds <= 0:
+        if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be > 0")
         self._settings = settings
         self._session_factory = session_factory
@@ -526,6 +573,13 @@ class LLMRouter:
         self._backoff_base_seconds = backoff_base_seconds
         self._backoff_max_seconds = backoff_max_seconds
         self._timeout_seconds = timeout_seconds
+        self._response_format_unsupported_models: set[str] = set()
+
+    def _resolve_timeout_seconds(self, settings: Settings) -> float:
+        if self._timeout_seconds is not None:
+            return self._timeout_seconds
+        configured = float(settings.llm_timeout_seconds)
+        return configured if configured > 0 else 60.0
 
     # -- outbound invocation -------------------------------------------------
     def _build_provider_kwargs(
@@ -535,18 +589,21 @@ class LLMRouter:
         messages: list[dict[str, str]],
         zero_prompt_logging: bool,
         api_key: str | None,
+        timeout_seconds: float,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "response_format": {"type": "json_object"},
-            "temperature": 0.0,
-            "timeout": self._timeout_seconds,
+            "timeout": timeout_seconds,
             "drop_params": True,
             # LiteLLM must not run its own unbounded retry loop; this router owns retries.
             "num_retries": 0,
             "turn_off_message_logging": bool(zero_prompt_logging),
         }
+        if model not in self._response_format_unsupported_models:
+            kwargs["response_format"] = {"type": "json_object"}
+        if supports_temperature(model):
+            kwargs["temperature"] = 0.0
         if api_key:
             kwargs["api_key"] = api_key
         return kwargs
@@ -558,6 +615,25 @@ class LLMRouter:
         import litellm
 
         return await litellm.acompletion(**kwargs)
+
+    async def _call_completion_bounded(self, kwargs: dict[str, Any], timeout_seconds: float) -> Any:
+        # Every provider call is hard-bounded even if the SDK/provider ignores ``timeout``.
+        return await asyncio.wait_for(self._call_completion(**kwargs), timeout=timeout_seconds)
+
+    async def _call_with_format_degrade(
+        self, kwargs: dict[str, Any], timeout_seconds: float
+    ) -> Any:
+        """Run one bounded call; retry once without ``response_format`` if rejected."""
+
+        try:
+            return await self._call_completion_bounded(kwargs, timeout_seconds)
+        except Exception as exc:
+            model = str(kwargs.get("model") or "")
+            if "response_format" not in kwargs or not is_response_format_rejection(exc):
+                raise
+            self._response_format_unsupported_models.add(model)
+            degraded = {key: value for key, value in kwargs.items() if key != "response_format"}
+            return await self._call_completion_bounded(degraded, timeout_seconds)
 
     def _estimate_cost(
         self,
@@ -638,6 +714,7 @@ class LLMRouter:
         messages: list[dict[str, str]],
         zero_prompt_logging: bool,
         api_key: str | None,
+        timeout_seconds: float,
         org_id: UUID,
         incident_id: UUID | None,
     ) -> _CallOutcome:
@@ -655,9 +732,10 @@ class LLMRouter:
                 messages=request_messages,
                 zero_prompt_logging=zero_prompt_logging,
                 api_key=api_key,
+                timeout_seconds=timeout_seconds,
             )
             try:
-                response = await self._call_completion(**kwargs)
+                response = await self._call_with_format_degrade(kwargs, timeout_seconds)
             except Exception as exc:
                 last_exc = exc
                 if not is_transient_error(exc):
@@ -745,6 +823,7 @@ class LLMRouter:
             {"role": "user", "content": scrubbed_user},
         ]
         api_key = settings.llm_api_key.get_secret_value().strip() or None
+        timeout_seconds = self._resolve_timeout_seconds(settings)
         started = time.perf_counter()
 
         total_prompt_tokens = 0
@@ -773,6 +852,7 @@ class LLMRouter:
                         messages=current_messages,
                         zero_prompt_logging=zero_prompt_logging,
                         api_key=api_key,
+                        timeout_seconds=timeout_seconds,
                         org_id=org_id,
                         incident_id=incident_uuid,
                     )
