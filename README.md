@@ -74,19 +74,26 @@ Benchmark results are reported **only** from real runs of `eval/run_bench.py` ag
 
 ```bash
 just bench
-# writes eval/results_<timestamp>.json (git-ignored)
+# writes eval/results_<timestamp>.json
 ```
 
-| Metric | Result |
-| --- | --- |
-| Total bugs | Not yet run |
-| Diagnosis hit rate | Not yet run |
-| Red-before valid rate | Not yet run |
-| Green-after pass rate | Not yet run |
-| Existing tests regression rate | Not yet run |
-| Median duration (sec) | Not yet run |
-| Mean cost (USD) | Not yet run |
-| Blocked invalid JSON count | Not yet run |
+### Measured live results (`daytona` sandbox, `gemini/gemini-flash-lite-latest`)
+
+| Metric | `pallets/flask#1528` (1 fixture) | `flask#1528` + `httpx#3441` (2 fixtures) |
+| --- | --- | --- |
+| Result file | `eval/results_20261220T140520Z.json` | `eval/results_20261220T141351Z.json` |
+| Total bugs | 1 | 2 |
+| Diagnosis hit rate | 1.0 | 0.5 |
+| Red-before valid rate | 1.0 | 0.0 |
+| Green-after pass rate | 0.0 | 0.0 |
+| Existing tests regression rate | 0.0 | 0.0 |
+| Median duration (sec) | 193.75 | 62.15 |
+| Mean cost (USD) | $0.014641 | $0.004953 |
+| Blocked invalid JSON count | 0 | 1 |
+
+**Honest note:** these are real, unedited runs using the free-tier `gemini/gemini-flash-lite-latest` model (DeepSeek returned HTTP 402 zero balance; `gemini-4-neon` returned HTTP 429 free-tier rate limit). Neither run produced a green verified patch: the first was blocked at patch generation on an invalid unified diff after repair retries, and the second blocked one fixture on invalid JSON and triaged the other below the 0.50 confidence threshold. Stronger coding models are recommended for a higher `green_after_pass_rate`.
+
+**Live deployment:** dashboard at [https://sentinelos-v2.vercel.app](https://sentinelos-v2.vercel.app) · API health at [https://sentinelos-v2-production.up.railway.app/health](https://sentinelos-v2-production.up.railway.app/health).
 
 Sample fixtures in `eval/sample_bugs.json` are real public bugs with pre-fix base commits and expected source files (`pallets/flask#1528`, `encode/httpx#3441`). The harness clones each fixture into a disposable temp checkout, runs the real orchestrator, records measured metrics, and deletes the checkout in `finally:`. It never mutates this repository.
 

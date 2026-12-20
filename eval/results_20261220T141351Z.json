@@ -1,0 +1,87 @@
+{
+  "status": "completed",
+  "timestamp": "20261220T141351Z",
+  "fixture_file": "sample_bugs.json",
+  "sandbox_provider": "daytona",
+  "sandbox_timeout_seconds": 180.0,
+  "models": [
+    "gemini/gemini-flash-lite-latest"
+  ],
+  "total_bugs": 2,
+  "diagnosis_hit_rate": 0.5,
+  "red_before_valid_rate": 0.0,
+  "green_after_pass_rate": 0.0,
+  "existing_tests_regression_rate": 0.0,
+  "median_duration_sec": 62.146996,
+  "mean_cost_usd": 0.004953,
+  "blocked_invalid_json_count": 1,
+  "run_wall_seconds": 124.641,
+  "metric_definitions": {
+    "total_bugs": "Number of fixtures attempted.",
+    "diagnosis_hit_rate": "Bugs whose persisted root_cause_json.target_files overlaps the fixture's expected_files, divided by total_bugs.",
+    "red_before_valid_rate": "Bugs with at least one patch attempt where red_before_pass is true (the regression test failed before the patch), divided by total_bugs.",
+    "green_after_pass_rate": "Bugs with at least one patch attempt where green_after_pass is true (the regression test passed after the patch), divided by total_bugs.",
+    "existing_tests_regression_rate": "Bugs with at least one patch attempt where existing_tests_pass is false (existing tests regressed), divided by total_bugs. Lower is better.",
+    "median_duration_sec": "Median end-to-end wall-clock seconds per bug, from disposable checkout through pipeline completion.",
+    "mean_cost_usd": "Mean persisted incident.llm_cost_usd per bug.",
+    "blocked_invalid_json_count": "Bugs blocked because strict JSON schema validation failed after the repair retry."
+  },
+  "results": [
+    {
+      "id": "flask-1528-request-stack-corruption",
+      "title": "Application/request stack corruption if unhandled exception is raised in session interface",
+      "repo": "pallets/flask",
+      "base_commit": "f22da31e7ff7f5ee30916b25c36087bdfc2ebbc1",
+      "status": "completed",
+      "incident_status": "blocked",
+      "run_stage": "patch",
+      "run_reason": "Patch generation blocked: LLM output for task 'patch' failed PatchProposal validation after repair retry: JSONDecodeError: Expecting ',' delimiter: line 1 column 92 (char 91)",
+      "error": "Patch generation blocked: LLM output for task 'patch' failed PatchProposal validation after repair retry: JSONDecodeError: Expecting ',' delimiter: line 1 column 92 (char 91)",
+      "confidence": 0.85,
+      "diagnosis_hit": true,
+      "expected_files": [
+        "flask/app.py"
+      ],
+      "diagnosed_target_files": [
+        "flask/app.py",
+        "flask/ctx.py"
+      ],
+      "red_before_valid": false,
+      "green_after_pass": false,
+      "existing_tests_regressed": false,
+      "blocked_invalid_json": true,
+      "duration_sec": 28.445142,
+      "pipeline_duration_sec": 19.78,
+      "cost_usd": 0.008134200000000001,
+      "attempts": []
+    },
+    {
+      "id": "httpx-3441-verify-false-cert-tuple",
+      "title": "httpx.ReadError: [SSL: TLSV13_ALERT_CERTIFICATE_REQUIRED] tlsv13 alert certificate required for version 0.28.0",
+      "repo": "encode/httpx",
+      "base_commit": "8ecb86f0d74ffc52d4663214fae9526bee89358d",
+      "status": "completed",
+      "incident_status": "triaged",
+      "run_stage": "diagnose",
+      "run_reason": "Diagnosis confidence 0.40 is below threshold 0.50; triaged without patch",
+      "error": "Diagnosis confidence 0.40 is below threshold 0.50; triaged without patch",
+      "confidence": 0.4,
+      "diagnosis_hit": false,
+      "expected_files": [
+        "httpx/_config.py"
+      ],
+      "diagnosed_target_files": [
+        "httpx/_client.py",
+        "httpx/_transports/default.py"
+      ],
+      "red_before_valid": false,
+      "green_after_pass": false,
+      "existing_tests_regressed": false,
+      "blocked_invalid_json": false,
+      "duration_sec": 95.848849,
+      "pipeline_duration_sec": 4.925,
+      "cost_usd": 0.0017721,
+      "attempts": []
+    }
+  ]
+}

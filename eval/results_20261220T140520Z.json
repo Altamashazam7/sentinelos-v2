@@ -1,0 +1,115 @@
+{
+  "status": "completed",
+  "timestamp": "20261220T140520Z",
+  "fixture_file": "sample_bugs.json",
+  "sandbox_provider": "daytona",
+  "sandbox_timeout_seconds": 180.0,
+  "models": [
+    "gemini/gemini-flash-lite-latest"
+  ],
+  "total_bugs": 1,
+  "diagnosis_hit_rate": 1.0,
+  "red_before_valid_rate": 1.0,
+  "green_after_pass_rate": 0.0,
+  "existing_tests_regression_rate": 0.0,
+  "median_duration_sec": 193.751698,
+  "mean_cost_usd": 0.014641,
+  "blocked_invalid_json_count": 0,
+  "run_wall_seconds": 194.042,
+  "metric_definitions": {
+    "total_bugs": "Number of fixtures attempted.",
+    "diagnosis_hit_rate": "Bugs whose persisted root_cause_json.target_files overlaps the fixture's expected_files, divided by total_bugs.",
+    "red_before_valid_rate": "Bugs with at least one patch attempt where red_before_pass is true (the regression test failed before the patch), divided by total_bugs.",
+    "green_after_pass_rate": "Bugs with at least one patch attempt where green_after_pass is true (the regression test passed after the patch), divided by total_bugs.",
+    "existing_tests_regression_rate": "Bugs with at least one patch attempt where existing_tests_pass is false (existing tests regressed), divided by total_bugs. Lower is better.",
+    "median_duration_sec": "Median end-to-end wall-clock seconds per bug, from disposable checkout through pipeline completion.",
+    "mean_cost_usd": "Mean persisted incident.llm_cost_usd per bug.",
+    "blocked_invalid_json_count": "Bugs blocked because strict JSON schema validation failed after the repair retry."
+  },
+  "results": [
+    {
+      "id": "flask-1528-request-stack-corruption",
+      "title": "Application/request stack corruption if unhandled exception is raised in session interface",
+      "repo": "pallets/flask",
+      "base_commit": "f22da31e7ff7f5ee30916b25c36087bdfc2ebbc1",
+      "status": "completed",
+      "incident_status": "blocked",
+      "run_stage": "patch",
+      "run_reason": "invalid unified diff: hunk line counts do not match the declared header",
+      "error": "invalid unified diff: hunk line counts do not match the declared header",
+      "confidence": 0.85,
+      "diagnosis_hit": true,
+      "expected_files": [
+        "flask/app.py"
+      ],
+      "diagnosed_target_files": [
+        "flask/app.py",
+        "flask/ctx.py"
+      ],
+      "red_before_valid": true,
+      "green_after_pass": false,
+      "existing_tests_regressed": false,
+      "blocked_invalid_json": false,
+      "duration_sec": 193.751698,
+      "pipeline_duration_sec": 188.002,
+      "cost_usd": 0.0146406,
+      "attempts": [
+        {
+          "attempt_number": 1,
+          "status": "blocked",
+          "target_files": [
+            "flask/app.py"
+          ],
+          "regression_test_path": "tests/test_session_exception.py",
+          "diff_sha256": "1cfaf7ded1f3bc3448d1a0b7d43a8e4394dca7e83f21a124449e58cf1259e624",
+          "test_sha256": "3d0a3c2ae7750edf32010ce946e3562dfb453a3efa00b763c92b0485ad540177",
+          "files_changed": 0,
+          "lines_changed": 0,
+          "red_before_pass": null,
+          "green_after_pass": null,
+          "existing_tests_pass": null,
+          "sandbox_provider": null,
+          "sandbox_duration_sec": null,
+          "block_reason": "invalid unified diff: hunk body exceeds declared line counts"
+        },
+        {
+          "attempt_number": 2,
+          "status": "rejected",
+          "target_files": [
+            "flask/app.py",
+            "flask/ctx.py"
+          ],
+          "regression_test_path": "tests/test_basic.py",
+          "diff_sha256": "2ad99daf950e16a0c676d0b851fd8010facc1512d7c4c61cfb4a4b4e4b2a5dc7",
+          "test_sha256": "29721913331aa460588bd9de3cd1c24226f062a9a64531cf92810a3673a0814b",
+          "files_changed": 2,
+          "lines_changed": 15,
+          "red_before_pass": true,
+          "green_after_pass": false,
+          "existing_tests_pass": null,
+          "sandbox_provider": "daytona",
+          "sandbox_duration_sec": 150.7755671999912,
+          "block_reason": "=== red stderr ===\n/usr/local/bin/python3: No module named pytest\n=== green-setup stderr ===\npatch apply failed: context mismatch at original line 2012\n=== green-setup ===\nFailed to apply patch in sandbox (exit 1): patch apply failed: context mismatch at original line 2012"
+        },
+        {
+          "attempt_number": 3,
+          "status": "blocked",
+          "target_files": [
+            "flask/app.py"
+          ],
+          "regression_test_path": "tests/test_basic.py",
+          "diff_sha256": "4b79298631d79b1e51d6f9eefbc110e900cc5f4a749bac5ad38a9a76e89ee50f",
+          "test_sha256": "c45d30adc3b59676daff01d959bab0c5713bade017e11477a10e22acd54f468e",
+          "files_changed": 0,
+          "lines_changed": 0,
+          "red_before_pass": null,
+          "green_after_pass": null,
+          "existing_tests_pass": null,
+          "sandbox_provider": null,
+          "sandbox_duration_sec": null,
+          "block_reason": "invalid unified diff: hunk line counts do not match the declared header"
+        }
+      ]
+    }
+  ]
+}
