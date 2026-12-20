@@ -38,6 +38,7 @@ from app.pipeline.orchestrator import (
     run_incident,
 )
 from app.pipeline.stage_patch import (
+    DiffSyntaxError,
     PatchGuardrailError,
     normalize_patch_text,
     parse_unified_diff,
@@ -327,6 +328,82 @@ def test_unified_diff_parser_tracks_files_and_line_counts() -> None:
     assert parsed_new.files[0].is_new_file
     assert parsed_new.files[0].path == "tests/test_new.py"
     assert parsed_new.lines_changed == 2
+
+
+def _multi_hunk_diff(first_header: str) -> str:
+    return (
+        "diff --git a/app/charges.py b/app/charges.py\n"
+        "--- a/app/charges.py\n"
+        "+++ b/app/charges.py\n"
+        f"{first_header}\n"
+        " context\n"
+        "-old\n"
+        "+new\n"
+        "+extra\n"
+        " context_two\n"
+        "@@ -40,2 +41,2 @@\n"
+        " context_three\n"
+        "-old_two\n"
+        "+new_two\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "declared_header",
+    ["@@ -10,8 +10,9 @@", "@@ -10,1 +10,1 @@"],
+)
+def test_multi_hunk_mismatched_counts_are_recounted_strictly(
+    checkout: Path, declared_header: str
+) -> None:
+    diff = _multi_hunk_diff(declared_header)
+    parsed = parse_unified_diff(diff)
+
+    assert parsed.lines_changed == 5
+    assert "@@ -10,3 +10,4 @@" in parsed.normalized_diff
+    assert "@@ -40,2 +41,2 @@" in parsed.normalized_diff
+    assert declared_header not in parsed.normalized_diff
+    assert parsed.files[0].removed_lines == ("old", "old_two")
+    assert parsed.files[0].added_lines == ("new", "extra", "new_two")
+
+    validated = validate_patch_proposal(
+        _proposal(diff=diff, target_files=["app/charges.py"]),
+        checkout,
+        repository_root=checkout,
+    )
+    assert "@@ -10,3 +10,4 @@" in validated.unified_diff
+    assert validated.lines_changed == 5
+    assert validated.diff_sha256 == sha256_text(validated.unified_diff)
+    assert validated.diff_sha256 != sha256_text(diff)
+
+
+def test_multi_hunk_hunk_header_with_section_heading_is_preserved() -> None:
+    diff = _multi_hunk_diff("@@ -10,7 +10,8 @@ def charge(amount):")
+    parsed = parse_unified_diff(diff)
+    assert "@@ -10,3 +10,4 @@ def charge(amount):" in parsed.normalized_diff
+
+
+def test_single_hunk_count_mismatches_still_raise_clear_diff_error() -> None:
+    too_many = (
+        "diff --git a/app/charges.py b/app/charges.py\n"
+        "--- a/app/charges.py\n"
+        "+++ b/app/charges.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+        "+extra\n"
+    )
+    with pytest.raises(DiffSyntaxError, match="unexpected line in diff"):
+        parse_unified_diff(too_many)
+
+    too_few = (
+        "diff --git a/app/charges.py b/app/charges.py\n"
+        "--- a/app/charges.py\n"
+        "+++ b/app/charges.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        " context\n"
+    )
+    with pytest.raises(DiffSyntaxError, match="hunk line counts do not match"):
+        parse_unified_diff(too_few)
 
 
 def test_new_files_only_allowed_under_tests(checkout: Path) -> None:
@@ -870,6 +947,117 @@ async def test_orchestrator_blocks_guardrail_violation_before_sandbox(
     timeline = await _fetch_timeline(session_factory, incident_id)
     assert timeline[-1].event_type == TimelineEventType.ERROR.value
     assert timeline[-1].stage == "patch"
+
+
+BAD_HUNK_DIFF = (
+    "diff --git a/app/charges.py b/app/charges.py\n"
+    "--- a/app/charges.py\n"
+    "+++ b/app/charges.py\n"
+    "@@ -x +y @@\n"
+    "-old\n"
+    "+new\n"
+)
+
+
+async def test_orchestrator_retries_invalid_diff_with_parser_feedback(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(monkeypatch, MAX_PATCH_RETRIES="1")
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+
+    router = FakeRouter(
+        [
+            _hypothesis(),
+            _proposal(diff=BAD_HUNK_DIFF),
+            _proposal(),
+        ]
+    )
+    runner = FakeSandboxRunner([_ok_sandbox()])
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=router,  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.AWAITING_APPROVAL
+    assert result.attempts == 2
+    assert router.tasks == ["diagnose", "patch", "patch"]
+    assert "Patch generation attempt 2" in router.prompts[2]
+    feedback = router.prompts[2]
+    assert "Exact parser error: invalid unified diff: invalid hunk header syntax" in feedback
+    assert "context (' ')" in feedback
+    assert "removal ('-')" in feedback
+    assert "addition ('+')" in feedback
+    assert "hunk body" in feedback
+    assert "match those exact counts" in feedback
+    # The invalid diff never reached the sandbox; only the retried valid patch did.
+    assert len(runner.requests) == 1
+    assert runner.requests[0].unified_diff == normalize_patch_text(VALID_DIFF)
+
+    attempts = await _fetch_patch_attempts(session_factory, incident_id)
+    assert [attempt.status for attempt in attempts] == [
+        PatchStatus.BLOCKED.value,
+        PatchStatus.VALIDATED.value,
+    ]
+    assert attempts[0].block_reason is not None
+    assert "invalid unified diff" in attempts[0].block_reason
+    timeline = await _fetch_timeline(session_factory, incident_id)
+    warnings = [event for event in timeline if event.event_type == TimelineEventType.WARNING.value]
+    assert len(warnings) == 1
+    assert warnings[0].stage == "patch"
+    assert warnings[0].payload_json is not None
+    assert "invalid unified diff" in warnings[0].payload_json["reason"]
+
+
+async def test_orchestrator_blocks_after_invalid_diff_retries_are_exhausted(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(monkeypatch, MAX_PATCH_RETRIES="1")
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+
+    router = FakeRouter(
+        [
+            _hypothesis(),
+            _proposal(diff=BAD_HUNK_DIFF),
+            _proposal(diff=BAD_HUNK_DIFF),
+        ]
+    )
+    runner = FakeSandboxRunner([_ok_sandbox()])
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=router,  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.BLOCKED
+    assert result.stage == "patch"
+    assert result.attempts == 2
+    assert result.reason is not None and "invalid unified diff" in result.reason
+    assert router.tasks == ["diagnose", "patch", "patch"]
+    assert runner.requests == []
+    attempts = await _fetch_patch_attempts(session_factory, incident_id)
+    assert [attempt.status for attempt in attempts] == [
+        PatchStatus.BLOCKED.value,
+        PatchStatus.BLOCKED.value,
+    ]
+    assert all(
+        attempt.block_reason is not None and "invalid unified diff" in attempt.block_reason
+        for attempt in attempts
+    )
 
 
 async def test_orchestrator_blocks_when_sandbox_runner_is_unavailable(

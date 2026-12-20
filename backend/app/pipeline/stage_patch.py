@@ -99,8 +99,10 @@ _SECRET_TOKEN_RE = re.compile(
 
 _HUNK_HEADER_RE = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
-    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?: .*)?$"
+    r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@(?P<trailing>(?: .*)?)$"
 )
+
+INVALID_DIFF_FAILURE_PREFIX = "invalid unified diff:"
 _DIFF_META_PREFIXES: tuple[str, ...] = (
     "index ",
     "new file mode ",
@@ -152,6 +154,7 @@ class ParsedFileDiff:
 class ParsedUnifiedDiff:
     files: tuple[ParsedFileDiff, ...]
     lines_changed: int
+    normalized_diff: str = ""
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -274,12 +277,19 @@ class _FileSection:
         "added_lines",
         "has_new",
         "has_old",
+        "hunk_header_index",
+        "hunk_new_actual",
+        "hunk_new_start",
+        "hunk_old_actual",
+        "hunk_old_start",
+        "hunk_trailing",
         "hunks",
         "in_hunk",
         "new_path",
         "new_remaining",
         "old_path",
         "old_remaining",
+        "overrun",
         "removed_lines",
     )
 
@@ -294,6 +304,55 @@ class _FileSection:
         self.new_remaining = 0
         self.added_lines: list[str] = []
         self.removed_lines: list[str] = []
+        self.hunk_header_index = -1
+        self.hunk_old_start = 0
+        self.hunk_new_start = 0
+        self.hunk_old_actual = 0
+        self.hunk_new_actual = 0
+        self.hunk_trailing = ""
+        self.overrun = False
+
+
+def _render_hunk_header(
+    *,
+    old_start: int,
+    old_count: int,
+    new_start: int,
+    new_count: int,
+    trailing: str,
+) -> str:
+    return f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{trailing}"
+
+
+def _is_hunk_body_line(line: str) -> bool:
+    return (
+        line.startswith(" ")
+        or line.startswith("+")
+        or line.startswith("-")
+        or line.startswith("\\ No newline at end of file")
+    )
+
+
+def _next_hunk_header_index(lines: list[str], start: int) -> int | None:
+    """Return the next valid ``@@`` boundary index before any file-section boundary."""
+
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("@@"):
+            return index if _HUNK_HEADER_RE.match(line) is not None else None
+        if line.startswith("diff --git ") or line.startswith("+++ "):
+            return None
+        if (
+            line.startswith("--- ")
+            and index + 1 < len(lines)
+            and lines[index + 1].startswith("+++ ")
+        ):
+            return None
+        if line != "" and not _is_hunk_body_line(line):
+            return None
+        index += 1
+    return None
 
 
 def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
@@ -337,27 +396,55 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
     while index < len(lines):
         line = lines[index]
 
-        # Inside a hunk body while declared counts remain.
+        # Inside a hunk body while declared counts remain (or absorbing overrun lines).
         if current is not None and current.in_hunk:
-            if current.old_remaining == 0 and current.new_remaining == 0:
+            if current.old_remaining == 0 and current.new_remaining == 0 and not current.overrun:
                 current.in_hunk = False
+            elif line.startswith("@@"):
+                # A new hunk header appeared before the previous header's declared
+                # counts were satisfied (or while absorbing extra body lines). Treat
+                # the new @@ as the structural boundary and rewrite the previous
+                # header with the exact counts observed in its body lines.
+                if _HUNK_HEADER_RE.match(line) is None:
+                    raise fail("invalid hunk header syntax")
+                if current.hunk_old_actual == 0 and current.hunk_new_actual == 0:
+                    raise fail("hunk body has no lines")
+                lines[current.hunk_header_index] = _render_hunk_header(
+                    old_start=current.hunk_old_start,
+                    old_count=current.hunk_old_actual,
+                    new_start=current.hunk_new_start,
+                    new_count=current.hunk_new_actual,
+                    trailing=current.hunk_trailing,
+                )
+                current.in_hunk = False
+                current.overrun = False
+                current.old_remaining = 0
+                current.new_remaining = 0
+                continue
             else:
                 if line.startswith("\\ No newline at end of file"):
                     index += 1
                     continue
                 tag = line[:1]
                 if tag == " " or line == "":
-                    current.old_remaining -= 1
-                    current.new_remaining -= 1
+                    current.hunk_old_actual += 1
+                    current.hunk_new_actual += 1
+                    if not current.overrun:
+                        current.old_remaining -= 1
+                        current.new_remaining -= 1
                 elif tag == "-":
-                    current.old_remaining -= 1
+                    current.hunk_old_actual += 1
+                    if not current.overrun:
+                        current.old_remaining -= 1
                     current.removed_lines.append(line[1:])
                 elif tag == "+":
-                    current.new_remaining -= 1
+                    current.hunk_new_actual += 1
+                    if not current.overrun:
+                        current.new_remaining -= 1
                     current.added_lines.append(line[1:])
                 else:
                     raise fail(f"invalid hunk line prefix: {line[:40]!r}")
-                if current.old_remaining < 0 or current.new_remaining < 0:
+                if not current.overrun and (current.old_remaining < 0 or current.new_remaining < 0):
                     raise fail("hunk body exceeds declared line counts")
                 index += 1
                 continue
@@ -396,11 +483,20 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             match = _HUNK_HEADER_RE.match(line)
             if match is None:
                 raise fail("invalid hunk header syntax")
+            old_start = int(match.group("old_start"))
             old_count = int(match.group("old_count") or 1)
+            new_start = int(match.group("new_start"))
             new_count = int(match.group("new_count") or 1)
             current.hunks += 1
             current.old_remaining = old_count
             current.new_remaining = new_count
+            current.hunk_header_index = index
+            current.hunk_old_start = old_start
+            current.hunk_new_start = new_start
+            current.hunk_old_actual = 0
+            current.hunk_new_actual = 0
+            current.hunk_trailing = match.group("trailing") or ""
+            current.overrun = False
             current.in_hunk = True
             if old_count == 0 and new_count == 0:
                 current.in_hunk = False
@@ -417,6 +513,20 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             if current is None:
                 current = _FileSection()
             index += 1
+            continue
+
+        # A completed hunk's body may contain more lines than its header declared.
+        # Only absorb them when a following valid ``@@`` header proves the boundary
+        # within the same file section; the header is then rewritten with exact counts.
+        if (
+            current is not None
+            and not current.in_hunk
+            and current.hunks >= 1
+            and _is_hunk_body_line(line)
+            and _next_hunk_header_index(lines, index + 1) is not None
+        ):
+            current.in_hunk = True
+            current.overrun = True
             continue
 
         if not line.strip():
@@ -446,6 +556,7 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             for section in sections
         ),
         lines_changed=lines_changed,
+        normalized_diff="\n".join(lines) + "\n",
     )
 
 
@@ -588,11 +699,16 @@ def validate_patch_proposal(
     if forbidden_test is not None:
         block(f"regression test path rejected: {forbidden_test}", test_path=test_path)
 
-    # 2. Strict unified diff syntax.
+    # 2. Strict unified diff syntax (multi-hunk count mismatches are recounted
+    #    safely by the parser; malformed syntax still blocks).
     try:
         parsed = parse_unified_diff(diff_text)
     except DiffSyntaxError as exc:
-        block(f"invalid unified diff: {exc}", test_path=test_path)
+        block(f"{INVALID_DIFF_FAILURE_PREFIX} {exc}", test_path=test_path)
+
+    if parsed.normalized_diff and parsed.normalized_diff != diff_text:
+        diff_text = parsed.normalized_diff
+        diff_sha = sha256_text(diff_text)
 
     parsed_paths = parsed.paths
     files_changed = len(parsed_paths)
@@ -777,6 +893,25 @@ def collect_source_context(
     return "\n\n".join(chunks)
 
 
+def is_invalid_diff_failure(failure: PatchValidationFailure) -> bool:
+    """True when a proposal was blocked specifically for unified-diff syntax."""
+
+    return failure.reason.startswith(INVALID_DIFF_FAILURE_PREFIX)
+
+
+def build_invalid_diff_retry_feedback(reason: str) -> str:
+    """Explicit retry instruction carrying the exact parser error back to the model."""
+
+    return (
+        "Previous patch attempt was rejected during unified diff syntax validation.\n"
+        f"Exact parser error: {scrub_text(reason)}\n"
+        "Fix the unified diff and return the complete JSON patch. Count every context "
+        "(' '), removal ('-'), and addition ('+') line inside each hunk body, and make "
+        "every @@ -old_start,old_count +new_start,new_count @@ header match those exact "
+        "counts. Do not omit lines, submit an invalid diff, or bypass guardrails."
+    )
+
+
 PATCH_SYSTEM_PROMPT = """You are SentinelOS, a principal engineer producing the smallest safe fix.
 You receive the incident evidence bundle, the root-cause diagnosis, read-only source
 excerpts and (on retries) the exact sandbox failure stderr.
@@ -796,7 +931,8 @@ Hard guardrails (violations block the incident before sandboxing):
   (uv.lock, package-lock.json, poetry.lock, yarn.lock, pnpm-lock.yaml, go.sum).
 - Keep the change minimal: respect the configured max files and max changed lines.
 - Never embed credentials, API keys or private keys.
-- Hunk headers must exactly match the hunk line counts.
+- Hunk headers must exactly match the hunk line counts: for each @@ header count
+  every context (' '), removal ('-'), and addition ('+') line in that hunk body.
 - Do not include markdown fences, commentary or extra keys."""
 
 
@@ -829,11 +965,11 @@ def build_patch_user_prompt(
         parts.extend(
             [
                 "",
-                "Previous sandbox validation failed with the following exact stderr.",
-                "Fix the underlying failure; do not merely weaken the regression test.",
-                "--- BEGIN SANDBOX STDERR ---",
+                "Previous patch attempt failed with the following exact error/feedback.",
+                "Address the exact failure; do not bypass guardrails or weaken the regression test.",
+                "--- BEGIN PREVIOUS FAILURE ---",
                 bounded,
-                "--- END SANDBOX STDERR ---",
+                "--- END PREVIOUS FAILURE ---",
             ]
         )
     parts.extend(["", "Return the PatchProposal JSON object now."])

@@ -47,8 +47,10 @@ from app.pipeline.stage_ingest import EvidenceBundle, build_evidence_bundle
 from app.pipeline.stage_patch import (
     PatchGenerationResult,
     ValidatedPatch,
+    build_invalid_diff_retry_feedback,
     collect_source_context,
     generate_patch,
+    is_invalid_diff_failure,
 )
 from app.schemas import RootCauseHypothesis
 from app.security import scrub_payload, scrub_text
@@ -591,6 +593,32 @@ async def _run_pipeline(
                     )
                     session.add(blocked_row)
                     await session.flush()
+                if (
+                    failure is not None
+                    and is_invalid_diff_failure(failure)
+                    and attempt_number < max_attempts
+                ):
+                    previous_failure = build_invalid_diff_retry_feedback(failure.reason)
+                    await _transition(
+                        session,
+                        incident,
+                        IncidentStatus.PATCHING,
+                        stage="patch",
+                        event_type=TimelineEventType.WARNING,
+                        message=(
+                            f"Patch attempt {attempt_number} failed unified diff syntax "
+                            f"validation; retrying ({attempt_number + 1}/{max_attempts})"
+                        ),
+                        payload={
+                            "attempt_number": attempt_number,
+                            "patch_attempt_id": (
+                                str(blocked_row.id) if blocked_row is not None else None
+                            ),
+                            "reason": failure.reason,
+                            "diff_sha256": failure.diff_sha256,
+                        },
+                    )
+                    continue
                 return await _block(
                     session,
                     incident,
