@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from alembic import command
 from app import __version__
-from app.db import Base, build_engine, describe_database, dispose_db
+from app.db import Base, build_engine, describe_database, dispose_db, ping_db
 from app.main import create_app
 from app.models import (
     MODEL_TABLES,
@@ -518,9 +519,60 @@ def test_settings_defaults_and_guardrails() -> None:
     assert settings.max_diff_lines == 200
     assert settings.max_patch_retries == 2
     assert settings.ws_ticket_ttl_seconds == 30
+    assert settings.health_db_timeout_seconds == 5.0
     assert settings.sentinelos_env == "local"
     with pytest.raises(ValidationError):
         Settings(_env_file=None, max_diff_files=0)
+
+
+def test_settings_normalizes_sandbox_provider_case_and_whitespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Settings(_env_file=None, sandbox_provider="Daytona").sandbox_provider == "daytona"
+    assert Settings(_env_file=None, sandbox_provider="DOCKER ").sandbox_provider == "docker"
+    assert Settings(_env_file=None, sandbox_provider="  docker  ").sandbox_provider == "docker"
+
+    monkeypatch.setenv("SANDBOX_PROVIDER", " Daytona ")
+    get_settings.cache_clear()
+    assert get_settings().sandbox_provider == "daytona"
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, sandbox_provider="unknown")
+
+
+async def test_ping_db_failure_logs_scrubbed_warning_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    secret_url = "postgresql://svc:supersecret-password@db.example.com:5432/postgres"
+    monkeypatch.setenv("DATABASE_URL", secret_url)
+    get_settings.cache_clear()
+
+    def _raise_timeout(*_args: object, **_kwargs: object) -> object:
+        raise TimeoutError("connection timed out")
+
+    monkeypatch.setattr("app.db.get_engine", _raise_timeout)
+    try:
+        with caplog.at_level(logging.WARNING, logger="sentinelos"):
+            assert await ping_db(timeout_seconds=0.25) is False
+    finally:
+        await dispose_db()
+
+    records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "db_health_probe_failed"
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.WARNING
+    fields = record.fields  # type: ignore[attr-defined]
+    assert fields["error_type"] == "TimeoutError"
+    assert fields["database"] == describe_database(secret_url)
+    assert "db.example.com" in fields["database"]
+    assert "svc" not in fields["database"]
+    assert "supersecret-password" not in fields["database"]
+    assert "supersecret-password" not in caplog.text
+    assert secret_url not in caplog.text
 
 
 def test_normalize_database_url_and_describe_database() -> None:

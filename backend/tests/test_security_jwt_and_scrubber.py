@@ -6,7 +6,7 @@ import base64
 import time
 from datetime import UTC, datetime
 from typing import Annotated, Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import jwt
@@ -19,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db import get_db
-from app.models import ApiKey, Membership, Organization, Role
+from app.models import ApiKey, Membership, Organization, Plan, Role
 from app.security import (
     Principal,
     clear_jwks_cache,
@@ -499,16 +499,109 @@ async def test_missing_credentials_returns_401_with_www_authenticate(
     assert "missing" in response.json()["detail"].lower()
 
 
-async def test_valid_jwt_without_membership_is_forbidden(
+async def test_first_jwt_login_auto_provisions_personal_org_and_reuses_it(
     client: httpx.AsyncClient,
     session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _enable_auth(monkeypatch)
-    await _seed_org(session_factory)
-    response = await client.get("/me", headers=_bearer(_hs256(_claims(sub="stranger"))))
-    assert response.status_code == 403
-    assert "membership" in response.json()["detail"].lower()
+    existing_org = await _seed_org(session_factory)
+    token = _hs256(_claims(sub="new-user", email="New.User@example.com"))
+
+    first = await client.get("/me", headers=_bearer(token))
+    assert first.status_code == 200
+    body = first.json()
+    assert body["role"] == "admin"
+    assert body["auth_method"] == "jwt"
+    assert body["user_id"] == "new-user"
+    assert body["email"] == "New.User@example.com"
+    org_id = body["org_id"]
+    assert org_id != str(existing_org)
+
+    async with session_factory() as session:
+        organizations = (await session.execute(select(Organization))).scalars().all()
+        assert len(organizations) == 2
+        provisioned = await session.get(Organization, UUID(org_id))
+        assert provisioned is not None
+        assert provisioned.name == "New.User Workspace"
+        assert provisioned.plan == Plan.FREE.value
+        assert provisioned.monthly_run_limit == 20
+        assert provisioned.max_concurrent_sandboxes == 1
+        assert provisioned.zero_prompt_logging is True
+
+        memberships = (
+            (
+                await session.execute(
+                    select(Membership).where(Membership.supabase_user_id == "new-user")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(memberships) == 1
+        assert str(memberships[0].org_id) == org_id
+        assert memberships[0].role == Role.ADMIN.value
+        assert memberships[0].email == "New.User@example.com"
+
+    second = await client.get("/me", headers=_bearer(token))
+    assert second.status_code == 200
+    assert second.json()["org_id"] == org_id
+    assert second.json()["role"] == "admin"
+
+    async with session_factory() as session:
+        org_count = (
+            await session.execute(select(func.count()).select_from(Organization))
+        ).scalar_one()
+        membership_count = (
+            await session.execute(
+                select(func.count())
+                .select_from(Membership)
+                .where(Membership.supabase_user_id == "new-user")
+            )
+        ).scalar_one()
+    assert org_count == 2
+    assert membership_count == 1
+
+
+async def test_first_jwt_login_without_email_uses_personal_workspace_name(
+    client: httpx.AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_auth(monkeypatch)
+    response = await client.get("/me", headers=_bearer(_hs256(_claims(sub="nameless"))))
+    assert response.status_code == 200
+    org_id = response.json()["org_id"]
+
+    async with session_factory() as session:
+        organization = await session.get(Organization, UUID(org_id))
+        assert organization is not None
+        assert organization.name == "Personal Workspace"
+
+
+async def test_unverified_jwt_and_api_key_auth_do_not_auto_provision(
+    client: httpx.AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_auth(monkeypatch)
+    bad_token = _hs256(
+        _claims(sub="ghost"), secret="wrong-secret-value-that-is-long-enough-for-hs256"
+    )
+    invalid_jwt = await client.get("/me", headers=_bearer(bad_token))
+    assert invalid_jwt.status_code == 401
+    invalid_api_key = await client.get("/me", headers={"X-API-Key": "sk_sentinel_invalid"})
+    assert invalid_api_key.status_code == 401
+
+    async with session_factory() as session:
+        org_count = (
+            await session.execute(select(func.count()).select_from(Organization))
+        ).scalar_one()
+        membership_count = (
+            await session.execute(select(func.count()).select_from(Membership))
+        ).scalar_one()
+    assert org_count == 0
+    assert membership_count == 0
 
 
 async def test_hs256_without_configured_secret_returns_503(

@@ -20,6 +20,7 @@ import httpx
 import jwt
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -547,11 +548,67 @@ def generate_api_key(prefix: str = "sk_sentinel") -> tuple[str, str]:
     return raw_key, hash_api_key(raw_key)
 
 
+def _personal_org_name(email: str | None) -> str:
+    """Derive a workspace name from the verified email prefix, with a safe fallback."""
+
+    prefix = email.split("@", 1)[0].strip() if email and "@" in email else ""
+    name = f"{prefix} Workspace" if prefix else "Personal Workspace"
+    return name[:255]
+
+
+async def _provision_personal_org(
+    db: AsyncSession, subject: str, claims: dict[str, Any]
+) -> Membership:
+    """Create a free personal workspace and admin membership for a first-time user.
+
+    Runs in a single transaction. If a concurrent first request wins a uniqueness race,
+    the transaction is rolled back and the existing membership is re-read.
+    """
+
+    claim_email = claims.get("email") if isinstance(claims.get("email"), str) else None
+    email = claim_email.strip() if claim_email and claim_email.strip() else None
+    organization = Organization(
+        name=_personal_org_name(email),
+        plan=Plan.FREE.value,
+        monthly_run_limit=20,
+        max_concurrent_sandboxes=1,
+        zero_prompt_logging=True,
+    )
+    try:
+        db.add(organization)
+        await db.flush()
+        membership = Membership(
+            org_id=organization.id,
+            supabase_user_id=subject,
+            email=email,
+            role=Role.ADMIN.value,
+        )
+        db.add(membership)
+        await db.commit()
+        return membership
+    except IntegrityError:
+        await db.rollback()
+        existing = (
+            await db.execute(
+                select(Membership)
+                .where(Membership.supabase_user_id == subject)
+                .order_by(Membership.created_at.asc(), Membership.id.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            raise AuthError(
+                "Could not provision organization membership",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from None
+        return existing
+
+
 async def _principal_from_claims(
     db: AsyncSession, claims: dict[str, Any], org_hint: str | None
 ) -> Principal:
     subject = str(claims["sub"]).strip()
-    stmt = select(Membership).where(Membership.supabase_user_id == subject)
+    requested_org: UUID | None = None
     if org_hint and org_hint.strip():
         try:
             requested_org = UUID(org_hint.strip())
@@ -559,13 +616,30 @@ async def _principal_from_claims(
             raise AuthError(
                 "Invalid X-Org-Id header", status_code=status.HTTP_403_FORBIDDEN
             ) from exc
-        stmt = stmt.where(Membership.org_id == requested_org)
-    stmt = stmt.order_by(Membership.created_at.asc(), Membership.id.asc()).limit(1)
-    membership = (await db.execute(stmt)).scalar_one_or_none()
+
+    async def _find_membership() -> Membership | None:
+        stmt = select(Membership).where(Membership.supabase_user_id == subject)
+        if requested_org is not None:
+            stmt = stmt.where(Membership.org_id == requested_org)
+        stmt = stmt.order_by(Membership.created_at.asc(), Membership.id.asc()).limit(1)
+        return (await db.execute(stmt)).scalar_one_or_none()
+
+    membership = await _find_membership()
     if membership is None:
-        raise AuthError(
-            "No organization membership for this user", status_code=status.HTTP_403_FORBIDDEN
-        )
+        # First authenticated login: provision a personal workspace only when the user
+        # has zero memberships anywhere and is not asking for a specific other org.
+        has_any_membership = (
+            await db.execute(
+                select(Membership.id).where(Membership.supabase_user_id == subject).limit(1)
+            )
+        ).scalar_one_or_none()
+        if has_any_membership is None and requested_org is None:
+            membership = await _provision_personal_org(db, subject, claims)
+        else:
+            raise AuthError(
+                "No organization membership for this user",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
     try:
         role = Role(membership.role)
     except ValueError as exc:

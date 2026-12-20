@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -144,13 +145,27 @@ async def ping_db(timeout_seconds: float = 1.0) -> bool:
 
     import asyncio
 
+    # Deferred import avoids a db -> telemetry -> security -> db import cycle.
+    from app.services.telemetry import log_event
+
     try:
         async with asyncio.timeout(timeout_seconds):
             engine = get_engine()
             async with engine.connect() as connection:
                 await connection.execute(text("SELECT 1"))
         return True
-    except Exception:
+    except Exception as exc:
+        try:
+            database = describe_database(get_settings().database_url)
+        except Exception:
+            database = "<unavailable>"
+        log_event(
+            "db_health_probe_failed",
+            level=logging.WARNING,
+            error_type=type(exc).__name__,
+            database=database,
+            timeout_seconds=timeout_seconds,
+        )
         return False
 
 

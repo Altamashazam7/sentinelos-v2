@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     daytona_api_key: SecretStr = SecretStr("")
     sentinelos_docker_image: str = "sentinel-os-sandbox:latest"
 
+    @field_validator("sandbox_provider", mode="before")
+    @classmethod
+    def _normalize_sandbox_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     # --- LLM routing (LiteLLM model strings) ----------------------------------
     llm_model: str = "ollama/qwen2.5-coder:7b"
     llm_fallback_models: Annotated[list[str], NoDecode] = []
@@ -102,7 +109,7 @@ class Settings(BaseSettings):
     # --- Tickets / timeouts ---------------------------------------------------------
     ws_ticket_ttl_seconds: int = Field(default=30, ge=1, le=300)
     redis_socket_timeout_seconds: float = Field(default=1.0, gt=0, le=30)
-    health_db_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
+    health_db_timeout_seconds: float = Field(default=5.0, gt=0, le=10)
 
     @field_validator("database_url", mode="before")
     @classmethod
