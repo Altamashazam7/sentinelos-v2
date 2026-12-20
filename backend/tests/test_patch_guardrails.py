@@ -761,6 +761,34 @@ async def test_orchestrator_full_pipeline_persists_timeline_and_awaits_approval(
     assert attempt.test_sha256 == sandbox_request.test_sha256
 
 
+async def test_orchestrator_forwards_configured_sandbox_timeout_in_request(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(
+        monkeypatch,
+        MAX_PATCH_RETRIES="2",
+        SANDBOX_TIMEOUT_SECONDS="180",
+    )
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+    runner = FakeSandboxRunner([_ok_sandbox()])
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=FakeRouter([_hypothesis(), _proposal()]),  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.AWAITING_APPROVAL
+    assert len(runner.requests) == 1
+    assert runner.requests[0].timeout_seconds == 180.0
+
+
 async def test_orchestrator_persists_sandbox_output_truncated_with_shared_helper(
     checkout: Path,
     session_factory: async_sessionmaker[AsyncSession],

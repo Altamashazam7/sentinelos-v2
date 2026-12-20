@@ -6,13 +6,15 @@ protocol:
 * :class:`HardenedDockerSandbox` runs a locked-down local Docker container:
   no network, read-only root filesystem, size-limited tmpfs, all capabilities
   dropped, ``no-new-privileges``, 1 CPU, 512 MB RAM, 64 PID limit, non-root UID
-  ``10001`` and a hard 60 second wall-clock timeout. The checkout is mounted
+  ``10001`` and a hard wall-clock timeout resolved from
+  :attr:`Settings.sandbox_timeout_seconds`. The checkout is mounted
   read-only and copied into an isolated in-container workspace so the host
   repository is never mutated.
 * :class:`DaytonaSandbox` is strictly **burst-only**: it creates a cloud sandbox
   only inside :meth:`run_red_green` (never during LLM inference), enforces the
-  per-org concurrency cap before creation, wraps all work in a hard 60 second
-  timeout and stops *and* deletes the sandbox unconditionally in ``finally``.
+  per-org concurrency cap before creation, wraps all work in a hard wall-clock
+  timeout resolved from :attr:`Settings.sandbox_timeout_seconds` and stops
+  *and* deletes the sandbox unconditionally in ``finally``.
   Without ``DAYTONA_API_KEY`` it fails cleanly as ``UNAVAILABLE``.
 
 Both runners enforce strict verification semantics:
@@ -33,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import math
 import os
 import re
 import shlex
@@ -60,7 +63,7 @@ from app.settings import Settings, get_settings
 # ===========================================================================
 # Public constants
 # ===========================================================================
-SANDBOX_TIMEOUT_SECONDS = 60.0
+SANDBOX_TIMEOUT_SECONDS = 180.0
 DAYTONA_AUTO_STOP_MINUTES = 1
 DOCKER_IMAGE_DEFAULT = "sentinel-os-sandbox:latest"
 DOCKER_USER = "10001:10001"
@@ -234,6 +237,33 @@ def active_sandbox_counts() -> dict[tuple[str, str], int]:
     """Return a snapshot of active sandbox counts per ``(provider, org_key)``."""
 
     return _CONCURRENCY.snapshot()
+
+
+def _coerce_timeout_seconds(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def resolve_sandbox_timeout_seconds(
+    settings: Settings | None = None, explicit: float | None = None
+) -> float:
+    """Resolve the sandbox timeout: explicit override -> settings -> constant."""
+
+    resolved = _coerce_timeout_seconds(explicit)
+    if resolved is not None:
+        return resolved
+    if settings is not None:
+        resolved = _coerce_timeout_seconds(settings.sandbox_timeout_seconds)
+        if resolved is not None:
+            return resolved
+    return SANDBOX_TIMEOUT_SECONDS
 
 
 def _org_key(request: SandboxRunRequest) -> str:
@@ -441,15 +471,19 @@ class HardenedDockerSandbox:
         settings: Settings | None = None,
         *,
         image: str | None = None,
-        timeout_seconds: float = SANDBOX_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
         executor: CommandExecutor | None = None,
         max_concurrent_sandboxes: int | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.image = image or self.settings.sentinelos_docker_image or DOCKER_IMAGE_DEFAULT
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = resolve_sandbox_timeout_seconds(self.settings, timeout_seconds)
         self._executor: CommandExecutor = executor or SubprocessCommandExecutor()
         self.max_concurrent_sandboxes = max_concurrent_sandboxes
+
+    def _effective_timeout(self, request: SandboxRunRequest) -> float:
+        override = _coerce_timeout_seconds(request.timeout_seconds)
+        return override if override is not None else self.timeout_seconds
 
     def _effective_limit(self, request: SandboxRunRequest) -> int:
         if self.max_concurrent_sandboxes is not None:
@@ -461,12 +495,17 @@ class HardenedDockerSandbox:
         request: SandboxRunRequest,
         container_name: str,
         input_dir: Path,
+        *,
+        timeout_seconds: float | None = None,
     ) -> list[str]:
         """Build the hardened ``docker run`` argv (all limits applied)."""
 
         checkout = Path(request.checkout).resolve()
         input_root = Path(input_dir).resolve()
-        sleep_seconds = max(1, int(self.timeout_seconds) + 5)
+        effective_timeout = _coerce_timeout_seconds(timeout_seconds) or self._effective_timeout(
+            request
+        )
+        sleep_seconds = max(1, int(effective_timeout) + 5)
         return [
             "docker",
             "run",
@@ -555,6 +594,7 @@ class HardenedDockerSandbox:
             )
 
         started = time.perf_counter()
+        timeout_seconds = self._effective_timeout(request)
         state = _StageOutcome()
         buffers = _OutputBuffers()
         container_name = (
@@ -562,14 +602,19 @@ class HardenedDockerSandbox:
             f"{uuid4().hex[:8]}"
         )
         input_dir: Path | None = None
-        deadline = started + self.timeout_seconds
+        deadline = started + timeout_seconds
         cleanup_args = ["docker", "rm", "-f", container_name]
 
         try:
             try:
                 input_dir = self._write_input_dir(request)
-                run_args = self.build_run_args(request, container_name, input_dir)
-                async with asyncio.timeout(self.timeout_seconds):
+                run_args = self.build_run_args(
+                    request,
+                    container_name,
+                    input_dir,
+                    timeout_seconds=timeout_seconds,
+                )
+                async with asyncio.timeout(timeout_seconds):
                     run_result = await self._executor(
                         run_args, timeout=max(0.001, deadline - time.perf_counter())
                     )
@@ -590,7 +635,7 @@ class HardenedDockerSandbox:
                     )
             except TimeoutError:
                 buffers.stderr.append(
-                    f"=== timeout ===\nSandbox timed out after {self.timeout_seconds:.1f}s"
+                    f"=== timeout ===\nSandbox timed out after {timeout_seconds:.1f}s"
                 )
             except SandboxUnavailableError:
                 raise
@@ -603,7 +648,7 @@ class HardenedDockerSandbox:
                 await asyncio.shield(
                     self._executor(
                         cleanup_args,
-                        timeout=min(CLEANUP_TIMEOUT_SECONDS, max(1.0, self.timeout_seconds)),
+                        timeout=min(CLEANUP_TIMEOUT_SECONDS, max(1.0, timeout_seconds)),
                     )
                 )
             if input_dir is not None:
@@ -774,7 +819,7 @@ class DaytonaSandbox:
         *,
         api_key: str | None = None,
         image: str | None = None,
-        timeout_seconds: float = SANDBOX_TIMEOUT_SECONDS,
+        timeout_seconds: float | None = None,
         max_concurrent_sandboxes: int | None = None,
         client: Any | None = None,
         client_factory: Any | None = None,
@@ -784,20 +829,26 @@ class DaytonaSandbox:
             api_key = self.settings.daytona_api_key.get_secret_value()
         self._api_key = (api_key or "").strip()
         self.image = image or DAYTONA_DEFAULT_IMAGE
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = resolve_sandbox_timeout_seconds(self.settings, timeout_seconds)
         self.max_concurrent_sandboxes = max_concurrent_sandboxes
         self._injected_client = client
         self._client_factory = client_factory
+
+    def _effective_timeout(self, request: SandboxRunRequest) -> float:
+        override = _coerce_timeout_seconds(request.timeout_seconds)
+        return override if override is not None else self.timeout_seconds
 
     def _effective_limit(self, request: SandboxRunRequest) -> int:
         if self.max_concurrent_sandboxes is not None:
             return max(1, int(self.max_concurrent_sandboxes))
         return max(1, int(request.max_concurrent_sandboxes or 2))
 
-    def _build_create_params(self, request: SandboxRunRequest) -> Any:
+    def _build_create_params(self, request: SandboxRunRequest, *, timeout_seconds: float) -> Any:
+        # A hard auto-stop must never fire before the configured wall-clock timeout.
+        auto_stop_minutes = max(DAYTONA_AUTO_STOP_MINUTES, int(math.ceil(timeout_seconds / 60.0)))
         kwargs: dict[str, Any] = {
             "image": self.image,
-            "auto_stop_interval": DAYTONA_AUTO_STOP_MINUTES,
+            "auto_stop_interval": auto_stop_minutes,
             "ephemeral": True,
             "network_block_all": True,
             "labels": {
@@ -881,6 +932,7 @@ class DaytonaSandbox:
             )
 
         started = time.perf_counter()
+        timeout_seconds = self._effective_timeout(request)
         state = _StageOutcome()
         buffers = _OutputBuffers()
         client: Any | None = None
@@ -889,13 +941,13 @@ class DaytonaSandbox:
 
         try:
             try:
-                async with asyncio.timeout(self.timeout_seconds):
+                async with asyncio.timeout(timeout_seconds):
                     client, own_client = await self._get_client()
                     if own_client is not None and client is None:  # pragma: no cover
                         raise SandboxUnavailableError(
                             "Daytona sandbox is UNAVAILABLE: no client configured"
                         )
-                    params = self._build_create_params(request)
+                    params = self._build_create_params(request, timeout_seconds=timeout_seconds)
                     try:
                         sandbox = await _maybe_await(client.create(params))
                     except Exception as exc:
@@ -914,10 +966,11 @@ class DaytonaSandbox:
                         language=language,
                         state=state,
                         buffers=buffers,
+                        timeout_seconds=timeout_seconds,
                     )
             except TimeoutError:
                 buffers.stderr.append(
-                    f"=== timeout ===\nDaytona sandbox timed out after {self.timeout_seconds:.1f}s"
+                    f"=== timeout ===\nDaytona sandbox timed out after {timeout_seconds:.1f}s"
                 )
         finally:
             # Unconditional teardown: stop then delete, even if either step fails.
@@ -948,6 +1001,7 @@ class DaytonaSandbox:
         test_path: str,
         workspace_dir: str,
         input_dir: str,
+        timeout_seconds: float,
     ) -> None:
         uploads: list[_UploadedFile] = []
         for relative_path, content in _collect_checkout_uploads(Path(request.checkout)):
@@ -978,7 +1032,7 @@ class DaytonaSandbox:
             sandbox,
             mkdir_command,
             cwd="/tmp",  # noqa: S108
-            timeout=max(1, int(self.timeout_seconds)),
+            timeout=max(1, int(timeout_seconds)),
         )
         if mkdir_result.returncode != 0:
             raise SandboxUnavailableError(
@@ -997,6 +1051,7 @@ class DaytonaSandbox:
         language: str,
         state: _StageOutcome,
         buffers: _OutputBuffers,
+        timeout_seconds: float,
     ) -> None:
         sandbox_root = f"/tmp/sentinelos-sandbox-{uuid4().hex[:12]}"  # noqa: S108
         workspace_dir = f"{sandbox_root}/workspace"
@@ -1007,8 +1062,9 @@ class DaytonaSandbox:
             test_path=test_path,
             workspace_dir=workspace_dir,
             input_dir=input_dir,
+            timeout_seconds=timeout_seconds,
         )
-        exec_timeout = max(1, int(self.timeout_seconds))
+        exec_timeout = max(1, int(timeout_seconds))
 
         # ---- Red: unpatched workspace + regression test must FAIL ----------
         red_command = shlex.join(build_regression_command(request, test_path))
@@ -1141,5 +1197,6 @@ __all__: Sequence[str] = (
     "create_sandbox_runner",
     "get_sandbox_runner",
     "reset_sandbox_concurrency_state",
+    "resolve_sandbox_timeout_seconds",
     "validate_sandbox_request",
 )

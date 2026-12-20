@@ -85,6 +85,9 @@ class SandboxRunRequest:
     test_command: str | None = None
     org_id: UUID | None = None
     max_concurrent_sandboxes: int = 2
+    # Explicit per-request override; ``None`` lets the runner use its configured
+    # ``sandbox_timeout_seconds`` setting.
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -697,6 +700,7 @@ async def _run_pipeline(
                 test_command=repository.test_command if repository is not None else None,
                 org_id=org.id,
                 max_concurrent_sandboxes=max(1, int(org.max_concurrent_sandboxes or 2)),
+                timeout_seconds=settings.sandbox_timeout_seconds,
             )
             try:
                 sandbox_result = await sandbox_runner.run_red_green(request)

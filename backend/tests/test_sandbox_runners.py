@@ -31,6 +31,7 @@ from app.services.sandbox import (
     build_regression_command,
     create_sandbox_runner,
     reset_sandbox_concurrency_state,
+    resolve_sandbox_timeout_seconds,
 )
 from app.services.sandbox_apply_patch import PatchApplyError, apply_unified_diff
 from app.settings import Settings
@@ -969,6 +970,110 @@ async def test_daytona_factory_owned_client_is_closed(checkout: Path) -> None:
     assert result.validated is True
     assert client.closed is True
     assert client.events == ["create", "stop", "delete", "close"]
+
+
+# ===========================================================================
+# Configurable sandbox timeout (SANDBOX_TIMEOUT_SECONDS)
+# ===========================================================================
+def test_sandbox_timeout_setting_defaults_and_reads_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SANDBOX_TIMEOUT_SECONDS", raising=False)
+    assert Settings(_env_file=None).sandbox_timeout_seconds == 180.0
+
+    monkeypatch.setenv("SANDBOX_TIMEOUT_SECONDS", "240")
+    settings = Settings(_env_file=None)
+    assert settings.sandbox_timeout_seconds == 240.0
+    assert resolve_sandbox_timeout_seconds(settings) == 240.0
+    assert resolve_sandbox_timeout_seconds(settings, 45.0) == 45.0
+    assert resolve_sandbox_timeout_seconds(None) == 180.0
+
+
+async def test_daytona_sandbox_timeout_env_flows_to_runner_and_exec(
+    checkout: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SANDBOX_TIMEOUT_SECONDS", "180")
+    settings = Settings(
+        _env_file=None,
+        sandbox_provider="daytona",
+        daytona_api_key="test-key",
+    )
+    client = FakeDaytonaClient()
+    runner = create_sandbox_runner(
+        settings=settings,
+        client_factory=lambda api_key: client,
+    )
+
+    assert isinstance(runner, DaytonaSandbox)
+    assert runner.timeout_seconds == 180.0
+
+    result = await runner.run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    sandbox = client.sandboxes[0]
+    recorded_timeouts = [timeout for _cmd, _cwd, timeout in sandbox.process.calls]
+    assert recorded_timeouts
+    assert set(recorded_timeouts) == {180}
+    assert client.created_params[0].auto_stop_interval == 3
+
+
+async def test_explicit_request_timeout_overrides_daytona_configured_timeout(
+    checkout: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        sandbox_provider="daytona",
+        daytona_api_key="test-key",
+        sandbox_timeout_seconds=180.0,
+    )
+    client = FakeDaytonaClient()
+    runner = DaytonaSandbox(settings=settings, client=client)
+
+    assert runner.timeout_seconds == 180.0
+
+    result = await runner.run_red_green(_make_request(checkout, timeout_seconds=240.0))
+
+    assert result.validated is True
+    sandbox = client.sandboxes[0]
+    recorded_timeouts = [timeout for _cmd, _cwd, timeout in sandbox.process.calls]
+    assert recorded_timeouts
+    assert set(recorded_timeouts) == {240}
+    assert client.created_params[0].auto_stop_interval == 4
+
+
+async def test_docker_sandbox_timeout_uses_settings_and_request_override(
+    checkout: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        sandbox_provider="docker",
+        sentinelos_docker_image="sentinel-os-sandbox:latest",
+        sandbox_timeout_seconds=180.0,
+    )
+    executor = FakeDockerExecutor()
+    runner = HardenedDockerSandbox(settings=settings, executor=executor)
+
+    assert runner.timeout_seconds == 180.0
+
+    result = await runner.run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    run_args = executor.calls[0]
+    assert run_args[run_args.index("sleep") + 1] == "185"
+    run_timeout = executor.timeouts[0]
+    assert 170.0 < run_timeout <= 180.0
+
+    override_executor = FakeDockerExecutor()
+    override_runner = HardenedDockerSandbox(settings=settings, executor=override_executor)
+    override_result = await override_runner.run_red_green(
+        _make_request(checkout, timeout_seconds=90.0)
+    )
+
+    assert override_result.validated is True
+    override_args = override_executor.calls[0]
+    assert override_args[override_args.index("sleep") + 1] == "95"
+    assert 80.0 < override_executor.timeouts[0] <= 90.0
 
 
 # ===========================================================================

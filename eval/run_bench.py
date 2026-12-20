@@ -771,6 +771,7 @@ def _unavailable_payload(
         "fixture_file": fixture_path.name,
         "fixture_count": total_fixture_count,
         "sandbox_provider": settings.sandbox_provider,
+        "sandbox_timeout_seconds": settings.sandbox_timeout_seconds,
         "models": settings.llm_model_chain,
         "total_bugs": None,
         "diagnosis_hit_rate": None,
@@ -857,7 +858,10 @@ async def _run_cli(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        sandbox_runner = create_sandbox_runner(settings=base_settings)
+        sandbox_runner = create_sandbox_runner(
+            settings=base_settings,
+            timeout_seconds=base_settings.sandbox_timeout_seconds,
+        )
     except SandboxUnavailableError as exc:
         payload = _unavailable_payload(
             status=STATUS_UNAVAILABLE,
@@ -917,6 +921,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
         "timestamp": timestamp,
         "fixture_file": fixture_path.name,
         "sandbox_provider": base_settings.sandbox_provider,
+        "sandbox_timeout_seconds": base_settings.sandbox_timeout_seconds,
         "models": base_settings.llm_model_chain,
         **metrics,
         "run_wall_seconds": round(max(0.0, time.perf_counter() - run_started), 3),
