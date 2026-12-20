@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC
 from statistics import median
 from typing import Annotated
@@ -65,6 +66,7 @@ from app.services.github_app import GitHubAppClient
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import query_similar_memories
 from app.services.sandbox import UnavailableSandboxRunner, create_sandbox_runner
+from app.services.telemetry import log_event
 from app.settings import Settings, get_settings
 from app.worker import enqueue_incident as default_enqueue_incident
 
@@ -81,7 +83,14 @@ async def _enqueue_for_request(request: Request, incident_id: UUID) -> bool:
     enqueuer = getattr(request.app.state, "enqueue_incident", None) or default_enqueue_incident
     try:
         return bool(await enqueuer(incident_id))
-    except Exception:
+    except Exception as exc:
+        log_event(
+            "request_enqueue_failed",
+            level=logging.WARNING,
+            incident_id=str(incident_id),
+            error_type=type(exc).__name__,
+            error=scrub_text(str(exc))[:500],
+        )
         return False
 
 

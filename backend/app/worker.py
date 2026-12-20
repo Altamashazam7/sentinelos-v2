@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -81,7 +80,9 @@ async def enqueue_incident(
         return False
     pool = None
     try:
-        pool = create_pool(build_redis_settings(active_settings), retry=0)
+        # ``arq.connections.create_pool`` is an async factory; await it so the
+        # connection pool is actually created before enqueueing.
+        pool = await create_pool(build_redis_settings(active_settings), retry=0)
         resolved_job_id = job_id or f"incident:{incident_id}:{time.time_ns()}"
         job = await pool.enqueue_job(
             JOB_PROCESS_INCIDENT,
@@ -95,12 +96,21 @@ async def enqueue_incident(
             level=logging.WARNING,
             incident_id=str(incident_id),
             error_type=type(exc).__name__,
+            error=scrub_text(str(exc))[:MAX_WORKER_ERROR_CHARS],
         )
         return False
     finally:
         if pool is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await pool.aclose()
+            except Exception as exc:
+                log_event(
+                    "enqueue_pool_close_failed",
+                    level=logging.WARNING,
+                    incident_id=str(incident_id),
+                    error_type=type(exc).__name__,
+                    error=scrub_text(str(exc))[:MAX_WORKER_ERROR_CHARS],
+                )
 
 
 # ===========================================================================
@@ -183,8 +193,15 @@ async def reconcile_stuck_incidents(
                 continue
             try:
                 enqueued = bool(await enqueue(incident_id))
-            except Exception:
+            except Exception as exc:
                 enqueued = False
+                log_event(
+                    "incident_requeue_error",
+                    level=logging.WARNING,
+                    incident_id=str(incident_id),
+                    error_type=type(exc).__name__,
+                    error=scrub_text(str(exc))[:MAX_WORKER_ERROR_CHARS],
+                )
             if enqueued:
                 requeued += 1
                 log_event("incident_requeued", incident_id=str(incident_id))

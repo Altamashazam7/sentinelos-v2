@@ -4,6 +4,7 @@ DB-first incident API and single-use WebSocket ticket replay.
 
 from __future__ import annotations
 
+import gc
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -49,7 +50,12 @@ from app.schemas import PatchProposal, RootCauseHypothesis
 from app.services.llm_router import LLMResult, LLMUnavailableError
 from app.services.memory import store_memory
 from app.settings import get_settings
-from app.worker import find_stuck_queued_incidents, reconcile_stuck_incidents
+from app.worker import (
+    JOB_PROCESS_INCIDENT,
+    enqueue_incident,
+    find_stuck_queued_incidents,
+    reconcile_stuck_incidents,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures and sample artifacts
@@ -1701,6 +1707,148 @@ async def test_stuck_queued_sweep_requeues_only_stale_queued_incidents(
             await session.execute(select(Incident).where(Incident.id == second_id))
         ).scalar_one()
         assert second_row.enqueued_at is None
+
+
+class _FakeArqPool:
+    def __init__(self) -> None:
+        self.enqueued: list[tuple[Any, tuple[Any, ...], dict[str, Any]]] = []
+        self.closed = False
+
+    async def enqueue_job(self, function: str, *args: Any, **kwargs: Any) -> Any:
+        self.enqueued.append((function, args, kwargs))
+        return {"job_id": kwargs.get("_job_id")}
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _install_fake_create_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[_FakeArqPool]:
+    """Replace ``app.worker.create_pool`` with an async factory that records pools.
+
+    ``arq.connections.create_pool`` is a coroutine function; the fake body only
+    runs when awaited, so a populated pool list proves it was actually awaited.
+    """
+
+    pools: list[_FakeArqPool] = []
+
+    async def fake_create_pool(settings: Any, *, retry: int = 0) -> _FakeArqPool:
+        del settings, retry
+        pool = _FakeArqPool()
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr("app.worker.create_pool", fake_create_pool)
+    return pools
+
+
+def _runtime_warnings(recwarn: Any) -> list[Any]:
+    gc.collect()
+    return [w for w in recwarn.list if issubclass(w.category, RuntimeWarning)]
+
+
+async def test_enqueue_incident_awaits_create_pool_and_closes_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    recwarn: Any,
+) -> None:
+    _set_env(monkeypatch, REDIS_URL="redis://localhost:6379/0")
+    pools = _install_fake_create_pool(monkeypatch)
+    incident_id = uuid.uuid4()
+
+    enqueued = await enqueue_incident(incident_id)
+
+    assert enqueued is True
+    assert len(pools) == 1
+    pool = pools[0]
+    assert pool.closed is True
+    function, args, kwargs = pool.enqueued[0]
+    assert function == JOB_PROCESS_INCIDENT
+    assert args == (str(incident_id),)
+    assert kwargs["_job_id"].startswith(f"incident:{incident_id}:")
+    assert _runtime_warnings(recwarn) == []
+
+
+async def test_reconcile_stuck_queued_awaits_create_pool_and_enqueues(
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    recwarn: Any,
+) -> None:
+    _set_env(monkeypatch, REDIS_URL="redis://localhost:6379/0")
+    pools = _install_fake_create_pool(monkeypatch)
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        org = Organization(name="Sweep Await Org", plan="team")
+        session.add(org)
+        await session.flush()
+        stale = Incident(
+            org_id=org.id,
+            source="manual",
+            title="stale stuck",
+            status=IncidentStatus.QUEUED.value,
+            created_at=now - timedelta(seconds=120),
+            enqueued_at=None,
+        )
+        session.add(stale)
+        await session.commit()
+        stale_id = stale.id
+
+    count = await reconcile_stuck_incidents(
+        session_factory=session_factory,
+        now=now,
+        threshold_seconds=60,
+    )
+
+    assert count == 1
+    assert len(pools) == 1
+    pool = pools[0]
+    assert pool.closed is True
+    assert pool.enqueued[0][0] == JOB_PROCESS_INCIDENT
+    assert pool.enqueued[0][1] == (str(stale_id),)
+    async with session_factory() as session:
+        refreshed = (
+            await session.execute(select(Incident).where(Incident.id == stale_id))
+        ).scalar_one()
+        assert refreshed.enqueued_at is not None
+    assert _runtime_warnings(recwarn) == []
+
+
+async def test_post_incidents_awaits_create_pool_and_returns_enqueued_true(
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    recwarn: Any,
+) -> None:
+    _set_env(
+        monkeypatch,
+        SENTINELOS_ENV="local",
+        SENTINELOS_AUTH_ENABLED="false",
+        REDIS_URL="redis://localhost:6379/0",
+    )
+    pools = _install_fake_create_pool(monkeypatch)
+    app = _build_test_app(session_factory)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incidents",
+            json={"title": "Enqueue await regression"},
+        )
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["enqueued"] is True
+    assert len(pools) == 1
+    pool = pools[0]
+    assert pool.closed is True
+    function, args, kwargs = pool.enqueued[0]
+    assert function == JOB_PROCESS_INCIDENT
+    assert args == (body["incident_id"],)
+    assert kwargs["_job_id"].startswith(f"incident:{body['incident_id']}:")
+    async with session_factory() as session:
+        incident = (
+            await session.execute(select(Incident).where(Incident.id == UUID(body["incident_id"])))
+        ).scalar_one()
+        assert incident.enqueued_at is not None
+    assert _runtime_warnings(recwarn) == []
 
 
 # ===========================================================================

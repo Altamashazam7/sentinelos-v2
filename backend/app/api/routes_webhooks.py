@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from typing import Annotated, Any
 from uuid import UUID
@@ -47,6 +48,7 @@ from app.security import (
 )
 from app.services.billing import PLAN_DEFINITIONS
 from app.services.github_app import sync_pull_request_feedback
+from app.services.telemetry import log_event
 from app.settings import Settings, get_settings
 from app.worker import enqueue_incident as default_enqueue_incident
 
@@ -97,7 +99,14 @@ async def _enqueue_for_request(request: Request, incident_id: UUID) -> bool:
     enqueuer = getattr(request.app.state, "enqueue_incident", None) or default_enqueue_incident
     try:
         return bool(await enqueuer(incident_id))
-    except Exception:
+    except Exception as exc:
+        log_event(
+            "webhook_enqueue_failed",
+            level=logging.WARNING,
+            incident_id=str(incident_id),
+            error_type=type(exc).__name__,
+            error=scrub_text(str(exc))[:500],
+        )
         return False
 
 
