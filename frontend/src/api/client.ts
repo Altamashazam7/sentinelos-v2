@@ -16,6 +16,9 @@ import type {
   IncidentStatus,
   OrganizationSettingsOut,
   OrganizationSettingsUpdate,
+  RepositoryCreate,
+  RepositoryOut,
+  RepositoryUpdate,
   WsTicketResponse,
 } from '../types';
 
@@ -230,6 +233,27 @@ export const api = {
     return apiRequest<OrganizationSettingsOut>('/organization', {
       method: 'PATCH',
       body: patch,
+    });
+  },
+
+  listRepositories(): Promise<RepositoryOut[]> {
+    return apiRequest<RepositoryOut[]>('/repositories');
+  },
+
+  createRepository(payload: RepositoryCreate): Promise<RepositoryOut> {
+    return apiRequest<RepositoryOut>('/repositories', { method: 'POST', body: payload });
+  },
+
+  updateRepository(repoId: string, patch: RepositoryUpdate): Promise<RepositoryOut> {
+    return apiRequest<RepositoryOut>(`/repositories/${encodeURIComponent(repoId)}`, {
+      method: 'PATCH',
+      body: patch,
+    });
+  },
+
+  deleteRepository(repoId: string): Promise<void> {
+    return apiRequest<void>(`/repositories/${encodeURIComponent(repoId)}`, {
+      method: 'DELETE',
     });
   },
 };

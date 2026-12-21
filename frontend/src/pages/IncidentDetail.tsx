@@ -123,6 +123,8 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
   }
 
   const repoLabel = repoName ?? (incident.repo_id ? shortId(incident.repo_id, 12) : '—');
+  const isTriaged = incident.status === 'triaged';
+  const triagedWithoutPatch = isTriaged && Boolean(incident.error_message);
 
   return (
     <div className="space-y-6">
@@ -152,7 +154,7 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
             <span
               className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${statusBadgeClass(incident.status)}`}
             >
-              {statusLabel(incident.status)}
+              {triagedWithoutPatch ? 'TRIAGED · NO PATCH' : statusLabel(incident.status)}
             </span>
             <span
               className={`inline-flex rounded-md border px-2 py-0.5 font-mono text-[10px] font-medium ${sourceBadgeClass(incident.source)}`}
@@ -223,9 +225,19 @@ export function IncidentDetailPage({ incidentId }: IncidentDetailPageProps) {
           </div>
 
           {incident.error_message ? (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-200 shadow-glow-rose">
-              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-rose-300">
-                Pipeline error
+            <div
+              className={`rounded-xl border px-4 py-3 text-sm ${
+                isTriaged
+                  ? 'border-amber-400/30 bg-amber-950/25 text-amber-100'
+                  : 'border-rose-500/30 bg-rose-950/25 text-rose-200 shadow-glow-rose'
+              }`}
+            >
+              <span
+                className={`font-mono text-[10px] font-semibold uppercase tracking-[0.14em] ${
+                  isTriaged ? 'text-amber-300' : 'text-rose-300'
+                }`}
+              >
+                {isTriaged ? 'Triage note · no patch opened' : 'Pipeline error'}
               </span>
               <span className="ml-2">{incident.error_message}</span>
             </div>

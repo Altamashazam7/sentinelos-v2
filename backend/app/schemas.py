@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -23,6 +24,7 @@ from app.models import (
 )
 
 SHA256_HEX_PATTERN = r"^[0-9a-f]{64}$"
+REPOSITORY_FULL_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +116,76 @@ class RepositoryOut(APIModel):
     github_installation_id: int | None = None
     active: bool
     created_at: datetime
+
+
+class RepositoryCreate(APIModel):
+    """Admin-only repository onboarding payload (strict, normalized ``owner/repo``)."""
+
+    model_config = ConfigDict(from_attributes=True, extra="forbid", str_strip_whitespace=True)
+
+    full_name: str = Field(min_length=3, max_length=255)
+    default_branch: str = Field(default="main", min_length=1, max_length=255)
+    language: Language = Language.PYTHON
+    test_command: str | None = Field(default=None, max_length=512)
+    github_installation_id: int | None = Field(default=None, gt=0)
+    active: bool = True
+
+    @field_validator("full_name")
+    @classmethod
+    def _normalize_full_name(cls, value: str) -> str:
+        cleaned = value.strip().strip("/")
+        if not REPOSITORY_FULL_NAME_PATTERN.fullmatch(cleaned):
+            raise ValueError("full_name must be 'owner/repo' using GitHub-safe characters")
+        owner, repo = cleaned.split("/", 1)
+        if owner in {".", ".."} or repo in {".", ".."}:
+            raise ValueError("full_name must be 'owner/repo' using GitHub-safe characters")
+        return cleaned
+
+    @field_validator("default_branch")
+    @classmethod
+    def _branch_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("default_branch must not be blank")
+        return cleaned
+
+    @field_validator("test_command")
+    @classmethod
+    def _clean_test_command(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class RepositoryUpdate(APIModel):
+    """Admin-only partial update; ``full_name`` is immutable after onboarding."""
+
+    model_config = ConfigDict(from_attributes=True, extra="forbid", str_strip_whitespace=True)
+
+    default_branch: str | None = Field(default=None, min_length=1, max_length=255)
+    language: Language | None = None
+    test_command: str | None = Field(default=None, max_length=512)
+    github_installation_id: int | None = Field(default=None, gt=0)
+    active: bool | None = None
+
+    @field_validator("default_branch")
+    @classmethod
+    def _branch_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("default_branch must not be blank")
+        return cleaned
+
+    @field_validator("test_command")
+    @classmethod
+    def _clean_test_command(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class OrganizationSettingsOut(APIModel):

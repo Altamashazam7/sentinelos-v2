@@ -78,6 +78,23 @@ export interface RepositoryOut {
   created_at: ISODateString;
 }
 
+export interface RepositoryCreate {
+  full_name: string;
+  default_branch?: string;
+  language?: Language;
+  test_command?: string | null;
+  github_installation_id?: number | null;
+  active?: boolean;
+}
+
+export interface RepositoryUpdate {
+  default_branch?: string | null;
+  language?: Language | null;
+  test_command?: string | null;
+  github_installation_id?: number | null;
+  active?: boolean | null;
+}
+
 export interface OrganizationSettingsOut {
   organization: OrganizationOut;
   repositories: RepositoryOut[];

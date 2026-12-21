@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, getErrorMessage } from '../api/client';
-import type { IntegrationStatus, OrganizationSettingsOut, SandboxProvider } from '../types';
+import type {
+  IntegrationStatus,
+  Language,
+  OrganizationSettingsOut,
+  RepositoryOut,
+  SandboxProvider,
+} from '../types';
 
 const INTEGRATION_LABELS: Record<string, string> = {
   llm: 'LLM router',
@@ -43,6 +49,13 @@ function planBadgeClass(plan: OrganizationSettingsOut['organization']['plan']): 
   }
 }
 
+function sortRepositories(repositories: RepositoryOut[]): RepositoryOut[] {
+  return [...repositories].sort(
+    (left, right) =>
+      left.full_name.localeCompare(right.full_name) || left.id.localeCompare(right.id),
+  );
+}
+
 export function Settings() {
   const [data, setData] = useState<OrganizationSettingsOut | null>(null);
   const [loading, setLoading] = useState(true);
@@ -50,6 +63,14 @@ export function Settings() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [repoFullName, setRepoFullName] = useState('');
+  const [repoBranch, setRepoBranch] = useState('main');
+  const [repoLanguage, setRepoLanguage] = useState<Language>('python');
+  const [repoTestCommand, setRepoTestCommand] = useState('');
+  const [repoSubmitting, setRepoSubmitting] = useState(false);
+  const [repoBusyId, setRepoBusyId] = useState<string | null>(null);
+  const [repoError, setRepoError] = useState<string | null>(null);
+  const [repoNotice, setRepoNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -93,6 +114,114 @@ export function Settings() {
       setSaveError(getErrorMessage(err));
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function connectRepository(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!data || repoSubmitting) {
+      return;
+    }
+    if (data.role !== 'admin') {
+      setRepoError('Only organization admins can connect repositories.');
+      return;
+    }
+    const fullName = repoFullName.trim();
+    if (!fullName) {
+      setRepoError('Repository name is required in owner/repo format.');
+      return;
+    }
+    setRepoSubmitting(true);
+    setRepoError(null);
+    setRepoNotice(null);
+    try {
+      const created = await api.createRepository({
+        full_name: fullName,
+        default_branch: repoBranch.trim() || 'main',
+        language: repoLanguage,
+        test_command: repoTestCommand.trim() || null,
+      });
+      setData((current) =>
+        current
+          ? {
+              ...current,
+              repositories: sortRepositories([...current.repositories, created]),
+            }
+          : current,
+      );
+      setRepoFullName('');
+      setRepoBranch(created.default_branch);
+      setRepoTestCommand('');
+      setRepoNotice(`Connected ${created.full_name}.`);
+    } catch (err) {
+      setRepoError(getErrorMessage(err));
+    } finally {
+      setRepoSubmitting(false);
+    }
+  }
+
+  async function toggleRepository(repository: RepositoryOut) {
+    if (!data || repoBusyId !== null) {
+      return;
+    }
+    if (data.role !== 'admin') {
+      setRepoError('Only organization admins can update repositories.');
+      return;
+    }
+    setRepoBusyId(repository.id);
+    setRepoError(null);
+    setRepoNotice(null);
+    try {
+      const updated = await api.updateRepository(repository.id, { active: !repository.active });
+      setData((current) =>
+        current
+          ? {
+              ...current,
+              repositories: current.repositories.map((item) =>
+                item.id === updated.id ? updated : item,
+              ),
+            }
+          : current,
+      );
+      setRepoNotice(
+        `${updated.full_name} is now ${updated.active ? 'active' : 'inactive'}.`,
+      );
+    } catch (err) {
+      setRepoError(getErrorMessage(err));
+    } finally {
+      setRepoBusyId(null);
+    }
+  }
+
+  async function removeRepository(repository: RepositoryOut) {
+    if (!data || repoBusyId !== null) {
+      return;
+    }
+    if (data.role !== 'admin') {
+      setRepoError('Only organization admins can remove repositories.');
+      return;
+    }
+    if (!window.confirm(`Remove ${repository.full_name} from this organization?`)) {
+      return;
+    }
+    setRepoBusyId(repository.id);
+    setRepoError(null);
+    setRepoNotice(null);
+    try {
+      await api.deleteRepository(repository.id);
+      setData((current) =>
+        current
+          ? {
+              ...current,
+              repositories: current.repositories.filter((item) => item.id !== repository.id),
+            }
+          : current,
+      );
+      setRepoNotice(`Removed ${repository.full_name}.`);
+    } catch (err) {
+      setRepoError(getErrorMessage(err));
+    } finally {
+      setRepoBusyId(null);
     }
   }
 
@@ -348,11 +477,122 @@ export function Settings() {
               this organization
             </p>
           </div>
+          <span className="rounded-md border border-slate-600/60 bg-slate-800/60 px-2 py-0.5 text-[11px] font-medium text-slate-300">
+            {canEdit ? 'admin controls' : 'read-only'}
+          </span>
         </div>
-        <div className="p-5">
+        <div className="space-y-5 p-5">
+          <form
+            onSubmit={(event) => void connectRepository(event)}
+            className="rounded-lg border border-slate-800 bg-ink-950/50 p-4"
+          >
+            <div>
+              <p className="mono-label text-slate-300">Connect repository</p>
+              <p className="mt-1 text-xs text-slate-500">
+                Admin-only onboarding. The worker only clones a repository during an active run.
+              </p>
+            </div>
+            <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-6">
+              <div className="md:col-span-2 xl:col-span-2">
+                <label htmlFor="repo-full-name" className="label">
+                  Repository (owner/repo)
+                </label>
+                <input
+                  id="repo-full-name"
+                  className="field"
+                  type="text"
+                  placeholder="acme/widgets"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={repoFullName}
+                  onChange={(event) => setRepoFullName(event.target.value)}
+                  disabled={!canEdit || repoSubmitting}
+                />
+              </div>
+              <div className="xl:col-span-1">
+                <label htmlFor="repo-default-branch" className="label">
+                  Default branch
+                </label>
+                <input
+                  id="repo-default-branch"
+                  className="field"
+                  type="text"
+                  placeholder="main"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={repoBranch}
+                  onChange={(event) => setRepoBranch(event.target.value)}
+                  disabled={!canEdit || repoSubmitting}
+                />
+              </div>
+              <div className="xl:col-span-1">
+                <label htmlFor="repo-language" className="label">
+                  Language
+                </label>
+                <select
+                  id="repo-language"
+                  className="field"
+                  value={repoLanguage}
+                  onChange={(event) => setRepoLanguage(event.target.value as Language)}
+                  disabled={!canEdit || repoSubmitting}
+                >
+                  <option value="python">python</option>
+                  <option value="node">node</option>
+                  <option value="go">go</option>
+                </select>
+              </div>
+              <div className="md:col-span-2 xl:col-span-2">
+                <label htmlFor="repo-test-command" className="label">
+                  Test command (optional)
+                </label>
+                <input
+                  id="repo-test-command"
+                  className="field"
+                  type="text"
+                  placeholder="pytest -q"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={repoTestCommand}
+                  onChange={(event) => setRepoTestCommand(event.target.value)}
+                  disabled={!canEdit || repoSubmitting}
+                />
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!canEdit || repoSubmitting || repoFullName.trim().length === 0}
+              >
+                {repoSubmitting ? 'Connecting…' : 'Connect repository'}
+              </button>
+              <span className="text-xs text-slate-500">
+                {canEdit
+                  ? 'Duplicates return HTTP 409; full_name is immutable after onboarding.'
+                  : 'Admin role required to connect, toggle, or remove repositories.'}
+              </span>
+            </div>
+            {repoError ? (
+              <div
+                className="mt-3 rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-200"
+                role="alert"
+              >
+                {repoError}
+              </div>
+            ) : null}
+            {repoNotice ? (
+              <div
+                className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-4 py-3 text-xs text-emerald-200"
+                role="status"
+              >
+                {repoNotice}
+              </div>
+            ) : null}
+          </form>
+
           {data.repositories.length === 0 ? (
             <p className="rounded-lg border border-dashed border-slate-700 px-4 py-6 text-center text-sm text-slate-400">
-              No repositories connected yet.
+              No repositories connected yet. Connect the repository SentinelOS should investigate.
             </p>
           ) : (
             <div className="overflow-x-auto rounded-lg border border-slate-800">
@@ -364,34 +604,65 @@ export function Settings() {
                     <th className="px-3 py-2.5 font-semibold">Language</th>
                     <th className="px-3 py-2.5 font-semibold">Test command</th>
                     <th className="px-3 py-2.5 font-semibold">Active</th>
+                    <th className="px-3 py-2.5 font-semibold">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
-                  {data.repositories.map((repo) => (
-                    <tr key={repo.id}>
-                      <td className="px-3 py-2.5 font-mono text-xs text-slate-200">
-                        {repo.full_name}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-xs text-slate-300">
-                        {repo.default_branch}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-300">{repo.language}</td>
-                      <td className="px-3 py-2.5 font-mono text-xs text-slate-400">
-                        {repo.test_command || '—'}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs">
-                        <span
-                          className={
-                            repo.active
-                              ? 'text-emerald-300'
-                              : 'text-slate-500'
-                          }
-                        >
-                          {repo.active ? 'active' : 'inactive'}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {data.repositories.map((repo) => {
+                    const busy = repoBusyId === repo.id;
+                    return (
+                      <tr key={repo.id}>
+                        <td className="px-3 py-2.5 font-mono text-xs text-slate-200">
+                          {repo.full_name}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-xs text-slate-300">
+                          {repo.default_branch}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-slate-300">{repo.language}</td>
+                        <td className="px-3 py-2.5 font-mono text-xs text-slate-400">
+                          {repo.test_command || '—'}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={repo.active}
+                              aria-label={`Toggle ${repo.full_name} active state`}
+                              disabled={!canEdit || repoBusyId !== null}
+                              onClick={() => void toggleRepository(repo)}
+                              className={`relative inline-flex h-6 w-11 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 disabled:cursor-not-allowed disabled:opacity-50 ${
+                                repo.active
+                                  ? 'border-emerald-400/50 bg-emerald-500/30'
+                                  : 'border-slate-600 bg-slate-800'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-4 w-4 transform rounded-full bg-slate-100 transition-transform ${
+                                  repo.active ? 'translate-x-5' : 'translate-x-1'
+                                }`}
+                              />
+                            </button>
+                            <span
+                              className={`text-xs ${repo.active ? 'text-emerald-300' : 'text-slate-500'}`}
+                            >
+                              {busy ? 'updating…' : repo.active ? 'active' : 'inactive'}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <button
+                            type="button"
+                            className="btn btn-danger py-1 text-xs"
+                            disabled={!canEdit || repoBusyId !== null}
+                            onClick={() => void removeRepository(repo)}
+                          >
+                            {busy ? 'Removing…' : 'Remove'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

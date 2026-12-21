@@ -224,7 +224,19 @@ def _incident_source_payload(incident: Incident) -> tuple[str, str | None, str |
     payload = (
         incident.raw_payload_scrubbed if isinstance(incident.raw_payload_scrubbed, dict) else None
     )
-    logs = _payload_text(payload, "logs", "log", "output") or ""
+    logs = (
+        _payload_text(
+            payload,
+            "logs",
+            "log",
+            "output",
+            "error_summary",
+            "error_message",
+            "message",
+            "failing_test",
+        )
+        or ""
+    )
     stack_trace = _payload_text(payload, "stack_trace", "stacktrace", "traceback")
     diff = _payload_text(payload, "diff")
     error_message = _payload_text(payload, "error_message", "error", "exception", "message")
