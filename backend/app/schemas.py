@@ -459,7 +459,7 @@ class RepoMemoryOut(APIModel):
 class ApiKeyCreate(APIModel):
     model_config = ConfigDict(from_attributes=True, extra="forbid")
 
-    name: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=120)
     role: Role = Role.VIEWER
 
     @field_validator("name")
@@ -475,11 +475,12 @@ class ApiKeyOut(APIModel):
     """API key metadata. Never includes the raw key or its hash."""
 
     id: UUID
-    org_id: UUID
     name: str
+    prefix: str
     role: Role
-    revoked: bool
     created_at: datetime
+    last_used_at: datetime | None = None
+    revoked_at: datetime | None = None
 
 
 class ApiKeyCreated(ApiKeyOut):

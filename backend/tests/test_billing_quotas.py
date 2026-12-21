@@ -842,7 +842,8 @@ async def test_full_rbac_matrix_across_routes(
         )
         assert created.status_code == 201
         created_body = created.json()
-        assert created_body["api_key"].startswith("sk_sentinel_")
+        assert created_body["api_key"].startswith("sos_")
+        assert created_body["prefix"] == "sos_"
         assert "key_hash" not in created_body
         created_id = created_body["id"]
 
@@ -851,7 +852,7 @@ async def test_full_rbac_matrix_across_routes(
         assert (await client.get("/incidents", headers=new_headers)).status_code == 200
         revoked = await client.delete(f"/api-keys/{created_id}", headers=keys["admin"])
         assert revoked.status_code == 200
-        assert revoked.json()["revoked"] is True
+        assert revoked.json()["revoked_at"] is not None
         assert (await client.get("/incidents", headers=new_headers)).status_code == 401
 
 

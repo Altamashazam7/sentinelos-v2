@@ -667,7 +667,7 @@ async def test_api_key_auth_uses_hashed_key_and_enforces_roles(
     _enable_auth(monkeypatch)
     org_id = await _seed_org(session_factory)
     raw_key, key_hash = generate_api_key()
-    assert raw_key.startswith("sk_sentinel_")
+    assert raw_key.startswith("sos_")
     assert len(key_hash) == 64
     assert hash_api_key(raw_key) == key_hash
 

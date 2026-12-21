@@ -107,6 +107,25 @@ export interface OrganizationSettingsOut {
   billing_period: string;
 }
 
+export interface ApiKeyOut {
+  id: UUID;
+  name: string;
+  prefix: string;
+  role: Role;
+  created_at: ISODateString;
+  last_used_at: ISODateString | null;
+  revoked_at: ISODateString | null;
+}
+
+export interface ApiKeyCreate {
+  name: string;
+  role: Role;
+}
+
+export interface ApiKeyCreated extends ApiKeyOut {
+  api_key: string;
+}
+
 // ---------------------------------------------------------------------------
 // Incidents
 // ---------------------------------------------------------------------------

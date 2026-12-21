@@ -1,5 +1,8 @@
 import { getAccessToken, getLocalApiKey } from '../lib/supabase';
 import type {
+  ApiKeyCreate,
+  ApiKeyCreated,
+  ApiKeyOut,
   ApplyFixRequest,
   ApplyFixResponse,
   EvolveReport,
@@ -253,6 +256,20 @@ export const api = {
 
   deleteRepository(repoId: string): Promise<void> {
     return apiRequest<void>(`/repositories/${encodeURIComponent(repoId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  listApiKeys(): Promise<ApiKeyOut[]> {
+    return apiRequest<ApiKeyOut[]>('/api-keys');
+  },
+
+  createApiKey(payload: ApiKeyCreate): Promise<ApiKeyCreated> {
+    return apiRequest<ApiKeyCreated>('/api-keys', { method: 'POST', body: payload });
+  },
+
+  revokeApiKey(keyId: string): Promise<ApiKeyOut> {
+    return apiRequest<ApiKeyOut>(`/api-keys/${encodeURIComponent(keyId)}`, {
       method: 'DELETE',
     });
   },

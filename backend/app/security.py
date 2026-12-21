@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
@@ -24,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
-from app.models import ApiKey, Membership, Organization, Plan, Role
+from app.models import ApiKey, Membership, Organization, Plan, Role, utcnow
 from app.settings import Settings, get_settings
 
 # ===========================================================================
@@ -535,13 +536,17 @@ class Principal:
         return ROLE_RANK[self.role] >= ROLE_RANK[minimum]
 
 
+API_KEY_PREFIX = "sos"
+API_KEY_DISPLAY_PREFIX = f"{API_KEY_PREFIX}_"
+
+
 def hash_api_key(raw_key: str) -> str:
     """SHA-256 hex digest stored in ``api_keys.key_hash``."""
 
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
-def generate_api_key(prefix: str = "sk_sentinel") -> tuple[str, str]:
+def generate_api_key(prefix: str = API_KEY_PREFIX) -> tuple[str, str]:
     """Return ``(raw_key, key_hash)``. Only the hash is persisted."""
 
     raw_key = f"{prefix}_{secrets.token_urlsafe(32)}"
@@ -656,6 +661,14 @@ async def _principal_from_claims(
     )
 
 
+def _api_key_last_used_is_stale(last_used_at: datetime | None, *, now: datetime) -> bool:
+    if last_used_at is None:
+        return True
+    if last_used_at.tzinfo is None:
+        last_used_at = last_used_at.replace(tzinfo=UTC)
+    return (now - last_used_at).total_seconds() >= 60
+
+
 async def _principal_from_api_key(db: AsyncSession, raw_key: str) -> Principal:
     key_hash = hash_api_key(raw_key)
     stmt = select(ApiKey).where(ApiKey.key_hash == key_hash, ApiKey.revoked.is_(False)).limit(1)
@@ -668,6 +681,12 @@ async def _principal_from_api_key(db: AsyncSession, raw_key: str) -> Principal:
         raise AuthError(
             "API key has an invalid role", status_code=status.HTTP_403_FORBIDDEN
         ) from exc
+
+    now = utcnow()
+    if _api_key_last_used_is_stale(api_key.last_used_at, now=now):
+        api_key.last_used_at = now
+        await db.commit()
+
     return Principal(
         org_id=api_key.org_id,
         role=role,

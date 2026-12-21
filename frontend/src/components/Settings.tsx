@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, getErrorMessage } from '../api/client';
+import { formatDateTime } from '../lib/format';
 import type {
+  ApiKeyOut,
   IntegrationStatus,
   Language,
   OrganizationSettingsOut,
   RepositoryOut,
+  Role,
   SandboxProvider,
 } from '../types';
 
@@ -71,6 +74,27 @@ export function Settings() {
   const [repoBusyId, setRepoBusyId] = useState<string | null>(null);
   const [repoError, setRepoError] = useState<string | null>(null);
   const [repoNotice, setRepoNotice] = useState<string | null>(null);
+  const [apiKeys, setApiKeys] = useState<ApiKeyOut[]>([]);
+  const [apiKeysLoading, setApiKeysLoading] = useState(false);
+  const [apiKeysError, setApiKeysError] = useState<string | null>(null);
+  const [newKeyName, setNewKeyName] = useState('');
+  const [newKeyRole, setNewKeyRole] = useState<Role>('viewer');
+  const [creatingKey, setCreatingKey] = useState(false);
+  const [createdKey, setCreatedKey] = useState<{ id: string; apiKey: string } | null>(null);
+  const [revokingKeyId, setRevokingKeyId] = useState<string | null>(null);
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
+
+  const loadApiKeys = useCallback(async () => {
+    setApiKeysLoading(true);
+    setApiKeysError(null);
+    try {
+      setApiKeys(await api.listApiKeys());
+    } catch (err) {
+      setApiKeysError(getErrorMessage(err));
+    } finally {
+      setApiKeysLoading(false);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -78,12 +102,17 @@ export function Settings() {
     try {
       const result = await api.getOrganizationSettings();
       setData(result);
+      if (result.role === 'admin') {
+        await loadApiKeys();
+      } else {
+        setApiKeys([]);
+      }
     } catch (err) {
       setError(getErrorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadApiKeys]);
 
   useEffect(() => {
     void load();
@@ -222,6 +251,91 @@ export function Settings() {
       setRepoError(getErrorMessage(err));
     } finally {
       setRepoBusyId(null);
+    }
+  }
+
+  async function createApiKey(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!data || creatingKey) {
+      return;
+    }
+    if (data.role !== 'admin') {
+      setApiKeysError('Only organization admins can create API keys.');
+      return;
+    }
+    const name = newKeyName.trim();
+    if (!name) {
+      setApiKeysError('API key name is required.');
+      return;
+    }
+    setCreatingKey(true);
+    setApiKeysError(null);
+    setKeyNotice(null);
+    setCreatedKey(null);
+    try {
+      const created = await api.createApiKey({ name, role: newKeyRole });
+      const { api_key, ...metadata } = created;
+      setApiKeys((current) => [metadata, ...current]);
+      setCreatedKey({ id: created.id, apiKey: api_key });
+      setNewKeyName('');
+      setNewKeyRole('viewer');
+    } catch (err) {
+      setApiKeysError(getErrorMessage(err));
+    } finally {
+      setCreatingKey(false);
+    }
+  }
+
+  async function copyCreatedKey() {
+    if (!createdKey) {
+      return;
+    }
+    if (!navigator.clipboard) {
+      setKeyNotice('Clipboard unavailable — select and copy the key manually.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(createdKey.apiKey);
+      setKeyNotice('API key copied to clipboard.');
+    } catch {
+      setKeyNotice('Clipboard unavailable — select and copy the key manually.');
+    }
+  }
+
+  function dismissCreatedKey() {
+    setCreatedKey(null);
+    setKeyNotice(null);
+  }
+
+  async function revokeApiKey(apiKey: ApiKeyOut) {
+    if (!data || revokingKeyId !== null) {
+      return;
+    }
+    if (data.role !== 'admin') {
+      setApiKeysError('Only organization admins can revoke API keys.');
+      return;
+    }
+    if (
+      !window.confirm(
+        `Revoke API key "${apiKey.name}"? Existing clients using it will fail with 401 immediately.`,
+      )
+    ) {
+      return;
+    }
+    setRevokingKeyId(apiKey.id);
+    setApiKeysError(null);
+    setKeyNotice(null);
+    try {
+      const updated = await api.revokeApiKey(apiKey.id);
+      setApiKeys((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      setCreatedKey((current) => (current && current.id === apiKey.id ? null : current));
+      setKeyNotice(`Revoked ${updated.name}.`);
+    } catch (err) {
+      setApiKeysError(getErrorMessage(err));
+    } finally {
+      setRevokingKeyId(null);
     }
   }
 
@@ -666,6 +780,218 @@ export function Settings() {
                 </tbody>
               </table>
             </div>
+          )}
+        </div>
+      </section>
+
+      <section className="panel" aria-label="API keys">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">API Keys</h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Org-scoped credentials for CI and automation. Plaintext keys are shown once at
+              creation; only SHA-256 hashes are stored.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-md border border-slate-700/80 bg-slate-900/50 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+              {apiKeys.filter((apiKey) => !apiKey.revoked_at).length} active
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost py-1 text-xs"
+              disabled={!canEdit || apiKeysLoading}
+              onClick={() => void loadApiKeys()}
+            >
+              {apiKeysLoading ? 'Refreshing…' : 'Refresh keys'}
+            </button>
+          </div>
+        </div>
+        <div className="space-y-4 p-5">
+          {!canEdit ? (
+            <p className="rounded-lg border border-dashed border-slate-700 px-4 py-6 text-center text-sm text-slate-400">
+              Only organization admins can view, create, or revoke API keys.
+            </p>
+          ) : (
+            <>
+              <form
+                onSubmit={(event) => void createApiKey(event)}
+                className="rounded-lg border border-slate-800 bg-ink-950/50 p-4"
+              >
+                <div>
+                  <p className="mono-label text-slate-300">Create API key</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Admin-only. The secret is returned once and never logged or stored in
+                    plaintext.
+                  </p>
+                </div>
+                <div className="mt-4 grid gap-3 md:grid-cols-[minmax(0,1fr)_180px_auto] md:items-end">
+                  <div>
+                    <label htmlFor="api-key-name" className="label">
+                      Key name
+                    </label>
+                    <input
+                      id="api-key-name"
+                      className="field"
+                      type="text"
+                      maxLength={120}
+                      placeholder="ci-runner"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={newKeyName}
+                      onChange={(event) => setNewKeyName(event.target.value)}
+                      disabled={creatingKey}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="api-key-role" className="label">
+                      Role
+                    </label>
+                    <select
+                      id="api-key-role"
+                      className="field"
+                      value={newKeyRole}
+                      onChange={(event) => setNewKeyRole(event.target.value as Role)}
+                      disabled={creatingKey}
+                    >
+                      <option value="viewer">viewer</option>
+                      <option value="approver">approver</option>
+                      <option value="admin">admin</option>
+                    </select>
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={creatingKey || newKeyName.trim().length === 0}
+                  >
+                    {creatingKey ? 'Creating…' : 'Create API key'}
+                  </button>
+                </div>
+              </form>
+
+              {createdKey ? (
+                <div
+                  className="rounded-lg border border-amber-400/40 bg-amber-950/25 p-4"
+                  role="alert"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-mono text-[11px] font-semibold uppercase tracking-wider text-amber-200">
+                        Copy this key now — it won't be shown again.
+                      </p>
+                      <code className="mt-2 block break-all rounded-md border border-amber-400/30 bg-ink-950/60 px-3 py-2 font-mono text-xs text-amber-100">
+                        {createdKey.apiKey}
+                      </code>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-primary py-1.5 text-xs"
+                        onClick={() => void copyCreatedKey()}
+                      >
+                        Copy key
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost py-1.5 text-xs"
+                        onClick={dismissCreatedKey}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {apiKeysError ? (
+                <div
+                  className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-200"
+                  role="alert"
+                >
+                  {apiKeysError}
+                </div>
+              ) : null}
+              {keyNotice ? (
+                <div
+                  className="rounded-lg border border-emerald-500/30 bg-emerald-950/25 px-4 py-3 text-xs text-emerald-200"
+                  role="status"
+                >
+                  {keyNotice}
+                </div>
+              ) : null}
+
+              {apiKeysLoading && apiKeys.length === 0 ? (
+                <p className="text-sm text-slate-400">Loading API keys…</p>
+              ) : apiKeys.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-slate-700 px-4 py-6 text-center text-sm text-slate-400">
+                  No API keys yet. Create one above for CI or automation access.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-slate-800">
+                  <table className="min-w-full divide-y divide-slate-800 text-left text-sm">
+                    <thead className="bg-ink-950/70 text-[11px] uppercase tracking-wider text-slate-400">
+                      <tr>
+                        <th className="px-3 py-2.5 font-semibold">Name</th>
+                        <th className="px-3 py-2.5 font-semibold">Prefix</th>
+                        <th className="px-3 py-2.5 font-semibold">Role</th>
+                        <th className="px-3 py-2.5 font-semibold">Created</th>
+                        <th className="px-3 py-2.5 font-semibold">Last used</th>
+                        <th className="px-3 py-2.5 font-semibold">Status</th>
+                        <th className="px-3 py-2.5 font-semibold">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {apiKeys.map((apiKey) => {
+                        const revoked = Boolean(apiKey.revoked_at);
+                        const busy = revokingKeyId === apiKey.id;
+                        return (
+                          <tr key={apiKey.id}>
+                            <td className="px-3 py-2.5 text-xs font-medium text-slate-200">
+                              {apiKey.name}
+                            </td>
+                            <td className="px-3 py-2.5 font-mono text-xs text-slate-300">
+                              {apiKey.prefix}
+                            </td>
+                            <td className="px-3 py-2.5 text-xs text-slate-300">
+                              {apiKey.role}
+                            </td>
+                            <td className="px-3 py-2.5 text-xs text-slate-400">
+                              {formatDateTime(apiKey.created_at)}
+                            </td>
+                            <td className="px-3 py-2.5 text-xs text-slate-400">
+                              {apiKey.last_used_at
+                                ? formatDateTime(apiKey.last_used_at)
+                                : 'Never'}
+                            </td>
+                            <td className="px-3 py-2.5 text-xs">
+                              <span
+                                className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
+                                  revoked
+                                    ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
+                                    : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                                }`}
+                              >
+                                {revoked ? 'Revoked' : 'Active'}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <button
+                                type="button"
+                                className="btn btn-danger py-1 text-xs"
+                                disabled={revoked || revokingKeyId !== null}
+                                onClick={() => void revokeApiKey(apiKey)}
+                              >
+                                {busy ? 'Revoking…' : revoked ? 'Revoked' : 'Revoke'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
           )}
         </div>
       </section>

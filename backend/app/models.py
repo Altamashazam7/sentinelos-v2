@@ -554,6 +554,8 @@ class ApiKey(Base):
         nullable=False,
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Short non-secret display prefix (for example ``sos_``) for key identification.
+    prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # SHA-256 hex digest of the raw key. The raw key is shown once at creation and never stored.
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     role: Mapped[str] = mapped_column(
@@ -562,6 +564,8 @@ class ApiKey(Base):
     revoked: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow, server_default=func.now()
     )
