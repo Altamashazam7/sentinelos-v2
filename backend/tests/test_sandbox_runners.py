@@ -351,6 +351,93 @@ async def test_docker_pytest_exit_5_existing_suite_is_treated_as_no_regression(
     assert result.validated is True
 
 
+async def test_docker_red_missing_pytest_is_environment_error_not_reproduction(
+    checkout: Path,
+) -> None:
+    def handler(args: list[str], index: int) -> Any:
+        del index
+        if args[:2] == ["docker", "exec"] and "pytest" in " ".join(args):
+            executor.pytest_calls += 1
+            return _command_result(
+                1,
+                "",
+                "/usr/local/bin/python3: No module named pytest",
+            )
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert "No module named pytest" in result.environment_error
+    assert "red-environment" in result.stderr
+    assert len(_pytest_exec_calls(executor)) == 1
+    assert executor.cleanup_calls()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected_fragment"),
+    [
+        (127, "", "sh: 1: python3: command not found", "not found"),
+        (4, "ERROR: usage: pytest [options]", "", "usage error"),
+        (5, "no tests ran", "", "collected no tests"),
+        (2, "ERROR collecting tests/test_regression.py", "", "collection"),
+    ],
+)
+async def test_docker_runner_crashes_are_not_red_before_pass(
+    checkout: Path,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected_fragment: str,
+) -> None:
+    def handler(args: list[str], index: int) -> Any:
+        del index
+        if args[:2] == ["docker", "exec"] and "pytest" in " ".join(args):
+            executor.pytest_calls += 1
+            return _command_result(returncode, stdout, stderr)
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is False
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert expected_fragment in result.environment_error
+    assert len(_pytest_exec_calls(executor)) == 1
+
+
+async def test_docker_genuine_pytest_failure_still_marks_red_before_pass(
+    checkout: Path,
+) -> None:
+    def handler(args: list[str], index: int) -> Any:
+        del index
+        if args[:2] == ["docker", "exec"] and "pytest" in " ".join(args):
+            executor.pytest_calls += 1
+            if executor.pytest_calls == 1:
+                return _command_result(
+                    1,
+                    "FAILED tests/test_regression.py::test_add_returns_sum - AssertionError",
+                    "AssertionError",
+                )
+            return _command_result(0, "1 passed")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is True
+    assert result.green_after_pass is True
+    assert result.existing_tests_pass is True
+    assert result.validated is True
+    assert result.environment_error is None
+
+
 async def test_docker_setup_failure_marks_unvalidated(checkout: Path) -> None:
     setup_error = "cp: cannot create '/workspace/app': Permission denied"
 
@@ -695,6 +782,8 @@ class DefaultDaytonaHandler:
         del process
         if command.startswith("mkdir -p"):
             return FakeExecResponse(0)
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
         if "apply_patch.py" in command:
             self.apply_calls += 1
             return FakeExecResponse(0, "applied patch")
@@ -829,6 +918,8 @@ def test_factory_selects_configured_provider() -> None:
 async def test_daytona_unconditional_delete_even_when_exec_raises(checkout: Path) -> None:
     async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
         del process
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
         if "pytest" in command:
             raise RuntimeError("exec transport exploded")
         return FakeExecResponse(0)
@@ -866,6 +957,8 @@ async def test_daytona_enforces_org_concurrency_cap_before_create(checkout: Path
 
     async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
         del process
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
         if "pytest" in command and not state["blocked"]:
             state["blocked"] = True
             started_event.set()
@@ -900,6 +993,8 @@ async def test_daytona_enforces_org_concurrency_cap_before_create(checkout: Path
 async def test_daytona_timeout_marks_unvalidated_and_cleans_up(checkout: Path) -> None:
     async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
         del process
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
         if "pytest" in command:
             await asyncio.sleep(5)
         return FakeExecResponse(0)
@@ -923,6 +1018,8 @@ async def test_daytona_output_is_scrubbed_and_truncated(checkout: Path) -> None:
 
     async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
         del process
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
         if "pytest" in command:
             state["calls"] += 1
             if state["calls"] == 1:
@@ -943,6 +1040,142 @@ async def test_daytona_output_is_scrubbed_and_truncated(checkout: Path) -> None:
     assert "[truncated " in result.stdout or "[truncated " in result.stderr
     assert FAKE_SECRET not in result.stdout
     assert FAKE_SECRET not in result.stderr
+
+
+async def test_daytona_red_missing_pytest_is_environment_error_not_reproduction(
+    checkout: Path,
+) -> None:
+    calls: list[str] = []
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        del process
+        calls.append(command)
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
+        if "apply_patch.py" in command:
+            return FakeExecResponse(0, "applied patch")
+        if "pytest" in command:
+            return FakeExecResponse(
+                1,
+                "",
+                "/usr/local/bin/python3: No module named pytest",
+            )
+        return FakeExecResponse(0)
+
+    client = FakeDaytonaClient(handler)
+    runner = DaytonaSandbox(client=client, timeout_seconds=5.0)
+    result = await runner.run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert "No module named pytest" in result.environment_error
+    assert "red-environment" in result.stderr
+    assert not any("apply_patch.py" in command for command in calls)
+    assert client.events == ["create", "stop", "delete"]
+
+
+async def test_daytona_pytest_probe_failure_blocks_before_red(
+    checkout: Path,
+) -> None:
+    calls: list[str] = []
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        del process
+        calls.append(command)
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pytest --version" in command:
+            return FakeExecResponse(
+                1,
+                "",
+                "/usr/local/bin/python3: No module named pytest",
+            )
+        raise AssertionError(f"red test should not run after failed probe: {command}")
+
+    client = FakeDaytonaClient(handler)
+    runner = DaytonaSandbox(client=client, timeout_seconds=5.0)
+    result = await runner.run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is False
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert "DAYTONA_SNAPSHOT" in result.environment_error
+    assert "No module named pytest" in result.environment_error
+    assert "red-environment" in result.stderr
+    assert not any("test_regression.py" in command for command in calls)
+    assert client.events == ["create", "stop", "delete"]
+
+
+async def test_daytona_genuine_pytest_failure_still_marks_red_before_pass(
+    checkout: Path,
+) -> None:
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        del process
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pytest --version" in command:
+            return FakeExecResponse(0, "pytest 8.0.0")
+        if "apply_patch.py" in command:
+            return FakeExecResponse(0, "applied patch")
+        if "pytest" in command:
+            if REGRESSION_PATH in command and "apply_patch.py" not in command:
+                # First genuine red run; subsequent calls are green/existing.
+                calls["pytest"] += 1
+                if calls["pytest"] == 1:
+                    return FakeExecResponse(
+                        1,
+                        "FAILED tests/test_regression.py::test_add_returns_sum - AssertionError",
+                        "AssertionError",
+                    )
+            calls["after"] += 1
+            if calls["after"] == 1:
+                return FakeExecResponse(0, "1 passed")
+            return FakeExecResponse(0, "existing passed")
+        return FakeExecResponse(0)
+
+    calls = {"pytest": 0, "after": 0}
+    client = FakeDaytonaClient(handler)
+    runner = DaytonaSandbox(client=client, timeout_seconds=5.0)
+    result = await runner.run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is True
+    assert result.green_after_pass is True
+    assert result.existing_tests_pass is True
+    assert result.validated is True
+    assert result.environment_error is None
+
+
+async def test_daytona_snapshot_setting_is_used_for_create_params(
+    checkout: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAYTONA_SNAPSHOT", "sentinelos-pytest-snapshot")
+    settings = Settings(
+        _env_file=None,
+        sandbox_provider="daytona",
+        daytona_api_key="test-key",
+    )
+    assert settings.daytona_snapshot == "sentinelos-pytest-snapshot"
+    client = FakeDaytonaClient()
+    runner = create_sandbox_runner(
+        settings=settings,
+        client_factory=lambda api_key: client,
+    )
+    assert isinstance(runner, DaytonaSandbox)
+    assert runner.snapshot == "sentinelos-pytest-snapshot"
+
+    result = await runner.run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    params = client.created_params[0]
+    assert params.snapshot == "sentinelos-pytest-snapshot"
+    assert not hasattr(params, "image")
+    assert params.network_block_all is True
 
 
 async def test_daytona_create_failure_is_unavailable(checkout: Path) -> None:

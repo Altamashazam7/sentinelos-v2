@@ -1051,6 +1051,68 @@ BAD_HUNK_DIFF = (
 )
 
 
+async def test_orchestrator_blocks_sandbox_environment_error_without_false_red(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(monkeypatch, MAX_PATCH_RETRIES="2")
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+
+    environment_error = (
+        "required test dependency is missing: /usr/local/bin/python3: No module named pytest"
+    )
+    router = FakeRouter([_hypothesis(), _proposal()])
+    runner = FakeSandboxRunner(
+        [
+            SandboxRunResult(
+                red_before_pass=False,
+                green_after_pass=None,
+                existing_tests_pass=None,
+                stdout="",
+                stderr=(
+                    "=== red stderr ===\n/usr/local/bin/python3: No module named pytest\n"
+                    f"=== red-environment ===\nSandbox environment error: {environment_error}"
+                ),
+                duration_sec=0.5,
+                provider="daytona",
+                environment_error=environment_error,
+            )
+        ]
+    )
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=router,  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.BLOCKED
+    assert result.stage == "validate"
+    assert result.reason is not None
+    assert "Sandbox environment error" in result.reason
+    assert "No module named pytest" in result.reason
+    assert result.attempts == 1
+    assert router.tasks == ["diagnose", "patch"]
+
+    attempts = await _fetch_patch_attempts(session_factory, incident_id)
+    assert len(attempts) == 1
+    assert attempts[0].status == PatchStatus.BLOCKED.value
+    assert attempts[0].red_before_pass is False
+    assert attempts[0].block_reason is not None
+    assert "Sandbox environment error" in attempts[0].block_reason
+    assert "No module named pytest" in attempts[0].block_reason
+
+    timeline = await _fetch_timeline(session_factory, incident_id)
+    assert timeline[-1].stage == "validate"
+    assert timeline[-1].payload_json is not None
+    assert timeline[-1].payload_json["environment_error"] == environment_error
+
+
 async def test_orchestrator_retries_invalid_diff_with_parser_feedback(
     checkout: Path,
     session_factory: async_sessionmaker[AsyncSession],

@@ -101,6 +101,7 @@ class SandboxRunResult:
     stderr: str = ""
     duration_sec: float = 0.0
     provider: SandboxProvider | str = SandboxProvider.DOCKER
+    environment_error: str | None = None
 
     @property
     def validated(self) -> bool:
@@ -759,6 +760,32 @@ async def _run_pipeline(
             attempt_row.sandbox_stderr = truncate_output(
                 scrub_text(truncate_output(sandbox_result.stderr or ""))
             )
+
+            if sandbox_result.environment_error:
+                environment_reason = (
+                    f"Sandbox environment error: {sandbox_result.environment_error}"
+                )
+                attempt_row.status = PatchStatus.BLOCKED.value
+                attempt_row.block_reason = scrub_text(environment_reason)[:1000]
+                return await _block(
+                    session,
+                    incident,
+                    stage="validate",
+                    reason=environment_reason,
+                    started=started,
+                    attempts=attempts_made,
+                    confidence=hypothesis.confidence,
+                    patch_attempt_id=attempt_row.id,
+                    payload={
+                        "environment_error": sandbox_result.environment_error,
+                        "attempt_number": attempt_number,
+                        "red_before_pass": sandbox_result.red_before_pass,
+                        "green_after_pass": sandbox_result.green_after_pass,
+                        "existing_tests_pass": sandbox_result.existing_tests_pass,
+                        "sandbox_provider": attempt_row.sandbox_provider,
+                        "stderr_excerpt": sandbox_result.stderr[:2000],
+                    },
+                )
 
             if sandbox_result.validated:
                 attempt_row.status = PatchStatus.VALIDATED.value

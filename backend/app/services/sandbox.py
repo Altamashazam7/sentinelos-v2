@@ -178,6 +178,7 @@ class _StageOutcome:
     red_before_pass: bool | None = None
     green_after_pass: bool | None = None
     existing_tests_pass: bool | None = None
+    environment_error: str | None = None
 
 
 @dataclass
@@ -352,13 +353,63 @@ def build_existing_command(request: SandboxRunRequest, test_path: str) -> list[s
     return ["go", "test", "./..."]
 
 
+_PYTEST_RUNNER_MISSING_RE = re.compile(
+    r"\bno module named ['\"]?(?:pytest|_pytest|pluggy)\b",
+    re.IGNORECASE,
+)
+_RUNNER_COMMAND_MISSING_RE = re.compile(
+    r"\b(?:python3?(?:\.\d+)?|pytest|node|npm|npx|go)\b"
+    r"[^\n]{0,60}\b(?:command not found|not found|no such file or directory)\b",
+    re.IGNORECASE,
+)
+_PYTEST_COLLECTION_ERROR_RE = re.compile(
+    r"(?:error collecting|errors during collection|error during collection)",
+    re.IGNORECASE,
+)
+
+
+def _red_environment_error(result: CommandResult, language: str) -> str | None:
+    """Return a clear reason when the red run failed before tests could execute.
+
+    Missing runners/dependencies, shell ``127`` errors, and pytest usage/collection
+    errors must never be mistaken for a reproduced test failure.
+    """
+
+    output = "\n".join(part for part in (result.stderr, result.stdout) if part).strip()
+    detail = _failure_detail(result, max_bytes=300)
+
+    if result.returncode == 127:
+        return f"test runner command was not found (exit code 127): {detail}"
+    if _PYTEST_RUNNER_MISSING_RE.search(output):
+        return f"required test dependency is missing: {detail}"
+    if _RUNNER_COMMAND_MISSING_RE.search(output):
+        return f"test runner command is unavailable: {detail}"
+
+    if language == "python":
+        if _PYTEST_COLLECTION_ERROR_RE.search(output):
+            return (
+                f"pytest error during collection before tests ran "
+                f"(exit code {result.returncode}): {detail}"
+            )
+        if result.returncode == 2:
+            return f"pytest execution was interrupted (exit code 2): {detail}"
+        if result.returncode == 3:
+            return f"pytest internal error (exit code 3): {detail}"
+        if result.returncode == 4:
+            return f"pytest usage error (exit code 4): {detail}"
+        if result.returncode == 5:
+            return f"pytest collected no tests (exit code 5): {detail}"
+    return None
+
+
 def _red_is_effective(exit_code: int, language: str) -> bool:
     """Whether a nonzero regression exit code proves the regression test failed."""
 
     if exit_code == 0:
         return False
-    if language == "python" and exit_code == 5:
-        # pytest exit code 5 = no tests collected; the generated test is inert.
+    if language == "python" and exit_code in {2, 3, 4, 5}:
+        # pytest exit 2/3 = interrupted/internal error, 4 = usage error,
+        # 5 = no tests collected; none prove the generated test failed.
         return False
     return True
 
@@ -409,6 +460,9 @@ def _finalize_result(
         stderr=stderr,
         duration_sec=max(0.0, time.perf_counter() - started),
         provider=provider,
+        environment_error=(
+            scrub_text(state.environment_error)[:1000] if state.environment_error else None
+        ),
     )
 
 
@@ -696,6 +750,16 @@ class HardenedDockerSandbox:
 
         red_result = await run_command(build_regression_command(request, test_path))
         _record_stage(buffers, "red", red_result)
+        environment_error = _red_environment_error(red_result, language)
+        if environment_error is not None:
+            state.red_before_pass = False
+            state.environment_error = environment_error
+            buffers.stderr.append(
+                "=== red-environment ===\n"
+                f"Sandbox environment error: {environment_error}. "
+                "The regression test did not run; refusing to count it as a reproduced failure."
+            )
+            return
         if not _red_is_effective(red_result.returncode, language):
             state.red_before_pass = False
             buffers.stderr.append(
@@ -819,6 +883,7 @@ class DaytonaSandbox:
         *,
         api_key: str | None = None,
         image: str | None = None,
+        snapshot: str | None = None,
         timeout_seconds: float | None = None,
         max_concurrent_sandboxes: int | None = None,
         client: Any | None = None,
@@ -829,6 +894,9 @@ class DaytonaSandbox:
             api_key = self.settings.daytona_api_key.get_secret_value()
         self._api_key = (api_key or "").strip()
         self.image = image or DAYTONA_DEFAULT_IMAGE
+        self.snapshot = (
+            snapshot if snapshot is not None else self.settings.daytona_snapshot
+        ).strip()
         self.timeout_seconds = resolve_sandbox_timeout_seconds(self.settings, timeout_seconds)
         self.max_concurrent_sandboxes = max_concurrent_sandboxes
         self._injected_client = client
@@ -847,7 +915,6 @@ class DaytonaSandbox:
         # A hard auto-stop must never fire before the configured wall-clock timeout.
         auto_stop_minutes = max(DAYTONA_AUTO_STOP_MINUTES, int(math.ceil(timeout_seconds / 60.0)))
         kwargs: dict[str, Any] = {
-            "image": self.image,
             "auto_stop_interval": auto_stop_minutes,
             "ephemeral": True,
             "network_block_all": True,
@@ -857,6 +924,20 @@ class DaytonaSandbox:
                 "attempt": str(request.attempt_number),
             },
         }
+        if self.snapshot:
+            try:
+                import warnings
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    from daytona_sdk import CreateSandboxFromSnapshotParams
+
+                return CreateSandboxFromSnapshotParams(snapshot=self.snapshot, **kwargs)
+            except ImportError:
+                from types import SimpleNamespace
+
+                return SimpleNamespace(snapshot=self.snapshot, **kwargs)
+        kwargs["image"] = self.image
         try:
             import warnings
 
@@ -1066,12 +1147,44 @@ class DaytonaSandbox:
         )
         exec_timeout = max(1, int(timeout_seconds))
 
+        # Verify the Python test runner is available before trusting any red outcome.
+        # A missing pytest must fail as an environment error, never as a reproduced bug.
+        if language == "python":
+            probe_command = shlex.join(["python3", "-m", "pytest", "--version"])
+            probe_result = await self._execute_sandbox_command(
+                sandbox, probe_command, cwd=workspace_dir, timeout=exec_timeout
+            )
+            _record_stage(buffers, "red-setup", probe_result)
+            if probe_result.returncode != 0:
+                detail = _failure_detail(probe_result, max_bytes=400)
+                environment_error = (
+                    "Python test runner is unavailable in the Daytona sandbox "
+                    f"(`python3 -m pytest --version` exited {probe_result.returncode}): "
+                    f"{detail}. Configure DAYTONA_SNAPSHOT with pytest installed."
+                )
+                state.red_before_pass = False
+                state.environment_error = environment_error
+                buffers.stderr.append(
+                    f"=== red-environment ===\nSandbox environment error: {environment_error}"
+                )
+                return
+
         # ---- Red: unpatched workspace + regression test must FAIL ----------
         red_command = shlex.join(build_regression_command(request, test_path))
         red_result = await self._execute_sandbox_command(
             sandbox, red_command, cwd=workspace_dir, timeout=exec_timeout
         )
         _record_stage(buffers, "red", red_result)
+        environment_error = _red_environment_error(red_result, language)
+        if environment_error is not None:
+            state.red_before_pass = False
+            state.environment_error = environment_error
+            buffers.stderr.append(
+                "=== red-environment ===\n"
+                f"Sandbox environment error: {environment_error}. "
+                "The regression test did not run; refusing to count it as a reproduced failure."
+            )
+            return
         if not _red_is_effective(red_result.returncode, language):
             state.red_before_pass = False
             buffers.stderr.append(

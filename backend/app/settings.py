@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     # --- Sandbox ---------------------------------------------------------------
     sandbox_provider: Literal["docker", "daytona"] = "docker"
     daytona_api_key: SecretStr = SecretStr("")
+    daytona_snapshot: str = ""
     sentinelos_docker_image: str = "sentinel-os-sandbox:latest"
     # Hard wall-clock timeout for one red -> green sandbox verification run.
     sandbox_timeout_seconds: float = Field(default=180.0, gt=0, le=600)
