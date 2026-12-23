@@ -773,11 +773,16 @@ def validate_patch_proposal(
             test_path=test_path,
         )
 
-    # 6. Declared target_files must not hide extra touched files.
+    # 6. Declared target_files must not hide extra touched files. A model may
+    #    legitimately list the separate regression test file even though its
+    #    contents are carried in regression_test_code rather than unified_diff;
+    #    the test path already passed strict normalization and policy checks above.
     parsed_set = set(parsed_paths)
     declared_set = set(normalized_declared)
-    if not declared_set.issubset(parsed_set):
-        hidden = sorted(declared_set - parsed_set)
+    missing_from_diff = declared_set - parsed_set
+    missing_from_diff.discard(test_path)
+    if missing_from_diff:
+        hidden = sorted(missing_from_diff)
         block(
             f"target_files lists paths not present in diff: {', '.join(hidden)}",
             target_files=normalized_declared,
@@ -908,7 +913,12 @@ def build_invalid_diff_retry_feedback(reason: str) -> str:
         "Fix the unified diff and return the complete JSON patch. Count every context "
         "(' '), removal ('-'), and addition ('+') line inside each hunk body, and make "
         "every @@ -old_start,old_count +new_start,new_count @@ header match those exact "
-        "counts. Do not omit lines, submit an invalid diff, or bypass guardrails."
+        "counts. Every context (unchanged) line inside a hunk body MUST begin with a "
+        "single leading space (' '); never drop that leading space or indent context "
+        "lines with anything else. Keep target_files to paths actually modified by "
+        "unified_diff; do not put regression_test_path in target_files unless "
+        "unified_diff also modifies it. Do not omit lines, submit an invalid diff, or "
+        "bypass guardrails."
     )
 
 
@@ -920,6 +930,7 @@ Return ONLY a single JSON object with these exact keys and no others:
 - "unified_diff": a valid unified diff fixing the root cause (use `--- a/path` and
   `+++ b/path` headers and `@@ -old_start,old_count +new_start,new_count @@` hunks)
 - "target_files": list of repo-relative POSIX paths modified by the diff
+  (do not list regression_test_path unless unified_diff also modifies it)
 - "regression_test_path": repo-relative path for the regression test under tests/
 - "regression_test_code": complete focused regression test source code
 - "explanation": short explanation of the change (may be empty)
@@ -931,6 +942,9 @@ Hard guardrails (violations block the incident before sandboxing):
   (uv.lock, package-lock.json, poetry.lock, yarn.lock, pnpm-lock.yaml, go.sum).
 - Keep the change minimal: respect the configured max files and max changed lines.
 - Never embed credentials, API keys or private keys.
+- Hunk body lines must each start with exactly one prefix character: a single
+  leading space (' ') for context (unchanged) lines, '-' for removal lines, and
+  '+' for addition lines. Never strip the leading space from context lines.
 - Hunk headers must exactly match the hunk line counts: for each @@ header count
   every context (' '), removal ('-'), and addition ('+') line in that hunk body.
 - Do not include markdown fences, commentary or extra keys."""

@@ -102,6 +102,9 @@ _RESPONSE_FORMAT_REJECTION_HINTS: tuple[str, ...] = (
     "json_object",
     "json mode",
     "json_mode",
+    # Groq rejects strict JSON-mode generations that fail its own validator with
+    # this error code; degrading to plain JSON output lets the repair flow run.
+    "json_validate_failed",
 )
 
 
@@ -282,13 +285,43 @@ def supports_temperature(model: str) -> bool:
     return name not in GEMINI_TEMPERATURE_UNSUPPORTED_MODELS
 
 
+def _error_search_text(exc: BaseException) -> str:
+    """Lowercased concatenation of exception text, body and response payload."""
+
+    fragments: list[str] = [str(exc)]
+    for attr in ("message", "body"):
+        value = getattr(exc, attr, None)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            fragments.append(value)
+        else:
+            try:
+                fragments.append(json.dumps(value, default=str))
+            except (TypeError, ValueError):
+                fragments.append(str(value))
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            text = getattr(response, "text", None)
+        except Exception:
+            text = None
+        if isinstance(text, str):
+            fragments.append(text)
+    return " ".join(fragments).lower()
+
+
 def is_response_format_rejection(exc: BaseException) -> bool:
-    """True when a provider/mock rejected ``response_format`` (JSON mode) specifically."""
+    """True when a provider/mock rejected ``response_format`` (JSON mode) specifically.
+
+    Also matches Groq's ``400 json_validate_failed`` strict-JSON validation failure,
+    which is resolved by retrying once without ``response_format``.
+    """
 
     status_code = extract_status_code(exc)
     if status_code is not None and status_code not in {400, 404, 422}:
         return False
-    text = str(exc).lower()
+    text = _error_search_text(exc)
     return any(hint in text for hint in _RESPONSE_FORMAT_REJECTION_HINTS)
 
 

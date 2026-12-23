@@ -39,6 +39,7 @@ from app.pipeline.orchestrator import (
     run_incident,
 )
 from app.pipeline.stage_patch import (
+    PATCH_SYSTEM_PROMPT,
     DiffSyntaxError,
     PatchGuardrailError,
     normalize_patch_text,
@@ -494,6 +495,63 @@ def test_undeclared_diff_files_are_rejected(checkout: Path) -> None:
             repository_root=checkout,
         )
     assert "not present in diff" in exc_info.value.failure.reason
+
+
+def test_target_files_may_include_separate_regression_test_path(checkout: Path) -> None:
+    (checkout / "flask").mkdir()
+    (checkout / "flask" / "ctx.py").write_text("VALUE = 1\n", encoding="utf-8")
+    diff = _single_file_diff("flask/ctx.py")
+
+    validated = validate_patch_proposal(
+        _proposal(
+            diff=diff,
+            target_files=["flask/ctx.py", "tests/test_basic.py"],
+            test_path="tests/test_basic.py",
+        ),
+        checkout,
+        repository_root=checkout,
+    )
+    assert validated.target_files == ("flask/ctx.py", "tests/test_basic.py")
+    assert validated.regression_test_path == "tests/test_basic.py"
+    assert validated.files_changed == 1
+
+    # Any other path missing from the diff is still rejected.
+    with pytest.raises(PatchGuardrailError) as exc_info:
+        validate_patch_proposal(
+            _proposal(
+                diff=diff,
+                target_files=["flask/ctx.py", "tests/test_basic.py", "flask/missing.py"],
+                test_path="tests/test_basic.py",
+            ),
+            checkout,
+            repository_root=checkout,
+        )
+    reason = exc_info.value.failure.reason
+    assert "not present in diff" in reason
+    assert "flask/missing.py" in reason
+    assert "tests/test_basic.py" not in reason
+
+    # Traversal on regression_test_path remains strictly rejected.
+    with pytest.raises(PatchGuardrailError) as exc_info:
+        validate_patch_proposal(
+            _proposal(
+                diff=diff,
+                target_files=["flask/ctx.py"],
+                test_path="../escape.py",
+            ),
+            checkout,
+            repository_root=checkout,
+        )
+    assert "invalid regression_test_path" in exc_info.value.failure.reason
+
+
+def test_patch_system_prompt_requires_context_prefix_and_target_file_accuracy() -> None:
+    assert "leading space (' ') for context" in PATCH_SYSTEM_PROMPT
+    assert "Never strip the leading space from context lines." in PATCH_SYSTEM_PROMPT
+    assert (
+        "do not list regression_test_path unless unified_diff also modifies it"
+        in PATCH_SYSTEM_PROMPT
+    )
 
 
 # ===========================================================================
@@ -1031,6 +1089,10 @@ async def test_orchestrator_retries_invalid_diff_with_parser_feedback(
     assert "addition ('+')" in feedback
     assert "hunk body" in feedback
     assert "match those exact counts" in feedback
+    assert "single leading space (' ')" in feedback
+    assert "never drop that leading space" in feedback
+    assert "do not put regression_test_path in target_files" in feedback
+    assert "unified_diff also modifies it" in feedback
     # The invalid diff never reached the sandbox; only the retried valid patch did.
     assert len(runner.requests) == 1
     assert runner.requests[0].unified_diff == normalize_patch_text(VALID_DIFF)

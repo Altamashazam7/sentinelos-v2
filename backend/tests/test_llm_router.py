@@ -619,6 +619,68 @@ async def test_response_format_rejection_degrades_cleanly_without_json_mode(
     assert is_response_format_rejection(rejection) is True
 
 
+def test_groq_json_validate_failed_error_is_detected_from_body() -> None:
+    groq_rejection = litellm.BadRequestError(
+        message=(
+            "Failed to validate JSON. Please adjust your prompt. "
+            "See 'failed_generation' for more details."
+        ),
+        model="qwen/qwen3.8-27b",
+        llm_provider="groq",
+        body={
+            "error": {
+                "message": "Failed to validate JSON.",
+                "type": "invalid_request_error",
+                "code": "json_validate_failed",
+            }
+        },
+    )
+    assert extract_status_code(groq_rejection) == 400
+    assert is_response_format_rejection(groq_rejection) is True
+
+    unrelated = litellm.BadRequestError(
+        message="Invalid API key provided",
+        model="qwen/qwen3.8-27b",
+        llm_provider="groq",
+        body={"error": {"code": "invalid_api_key"}},
+    )
+    assert is_response_format_rejection(unrelated) is False
+
+
+async def test_groq_json_validate_failed_degrades_cleanly_without_json_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    model = "groq/qwen/qwen3.8-27b"
+    settings = make_settings(monkeypatch, llm_model=model)
+    rejection = litellm.BadRequestError(
+        message=(
+            "Failed to validate JSON. Please adjust your prompt. "
+            "See 'failed_generation' for more details."
+        ),
+        model="qwen/qwen3.8-27b",
+        llm_provider="groq",
+        body={"error": {"code": "json_validate_failed"}},
+    )
+    completion = FakeCompletion(
+        [rejection, make_response(valid_payload()), make_response(valid_payload())]
+    )
+    telemetry, _ = make_telemetry(settings)
+    router, _ = build_router(settings, session_factory, completion, telemetry)
+
+    first = await router.complete_json("patch", "system", "user", Diagnosis, org)
+    second = await router.complete_json("patch", "system", "user", Diagnosis, org)
+
+    assert first.data == Diagnosis.model_validate(valid_payload())
+    assert second.data == Diagnosis.model_validate(valid_payload())
+    assert len(completion.calls) == 3
+    assert completion.calls[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in completion.calls[1]
+    assert completion.calls[1]["model"] == model
+    assert "response_format" not in completion.calls[2]
+
+
 async def test_stalled_acompletion_times_out_cleanly_with_bounded_timeout(
     monkeypatch: pytest.MonkeyPatch,
     session_factory: async_sessionmaker[AsyncSession],
