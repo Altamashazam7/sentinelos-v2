@@ -284,23 +284,44 @@ def test_secret_and_private_key_content_is_rejected(checkout: Path) -> None:
             "-old\n"
             "+new\n"
         ),
-        # Hunk body has more lines than the header declares.
+        # Corrupt hunk header missing its closing marker.
+        (
+            "diff --git a/app/charges.py b/app/charges.py\n"
+            "--- a/app/charges.py\n"
+            "+++ b/app/charges.py\n"
+            "@@ -1,1 +1,1\n"
+            "-old\n"
+            "+new\n"
+        ),
+        # Invalid body line prefix inside a hunk.
         (
             "diff --git a/app/charges.py b/app/charges.py\n"
             "--- a/app/charges.py\n"
             "+++ b/app/charges.py\n"
             "@@ -1 +1 @@\n"
             "-old\n"
+            "?bad\n"
             "+new\n"
-            "+extra\n"
         ),
-        # Hunk body has fewer lines than the header declares.
+        # Blank line without a leading context prefix inside a hunk body.
         (
             "diff --git a/app/charges.py b/app/charges.py\n"
             "--- a/app/charges.py\n"
             "+++ b/app/charges.py\n"
             "@@ -1,2 +1,2 @@\n"
-            " context\n"
+            "\n"
+            "-old\n"
+            "+new\n"
+        ),
+        # Empty hunk body before another valid hunk.
+        (
+            "diff --git a/app/charges.py b/app/charges.py\n"
+            "--- a/app/charges.py\n"
+            "+++ b/app/charges.py\n"
+            "@@ -1 +1 @@\n"
+            "@@ -5 +5 @@\n"
+            "-old\n"
+            "+new\n"
         ),
         # Missing +++ header.
         ("--- a/app/charges.py\n@@ -1 +1 @@\n-old\n+new\n"),
@@ -312,6 +333,22 @@ def test_invalid_unified_diff_hunk_syntax_is_rejected(checkout: Path, bad_diff: 
     with pytest.raises(PatchGuardrailError) as exc_info:
         validate_patch_proposal(_proposal(diff=bad_diff), checkout, repository_root=checkout)
     assert "invalid unified diff" in exc_info.value.failure.reason
+
+
+def test_unified_diff_parser_rejects_empty_and_traversal_headers() -> None:
+    with pytest.raises(DiffSyntaxError, match="diff is empty"):
+        parse_unified_diff("  \n\n")
+
+    traversal = (
+        "diff --git a/../etc/passwd b/../etc/passwd\n"
+        "--- a/../etc/passwd\n"
+        "+++ b/../etc/passwd\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+    )
+    with pytest.raises(DiffSyntaxError, match="traversal"):
+        parse_unified_diff(traversal)
 
 
 def test_unified_diff_parser_tracks_files_and_line_counts() -> None:
@@ -356,18 +393,21 @@ def _multi_hunk_diff(first_header: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "declared_header",
-    ["@@ -10,8 +10,9 @@", "@@ -10,1 +10,1 @@"],
+    ("declared_header", "expected_second_header"),
+    [
+        ("@@ -10,8 +10,9 @@", "@@ -40,2 +36,2 @@"),
+        ("@@ -10,1 +10,1 @@", "@@ -40,2 +44,2 @@"),
+    ],
 )
 def test_multi_hunk_mismatched_counts_are_recounted_strictly(
-    checkout: Path, declared_header: str
+    checkout: Path, declared_header: str, expected_second_header: str
 ) -> None:
     diff = _multi_hunk_diff(declared_header)
     parsed = parse_unified_diff(diff)
 
     assert parsed.lines_changed == 5
     assert "@@ -10,3 +10,4 @@" in parsed.normalized_diff
-    assert "@@ -40,2 +41,2 @@" in parsed.normalized_diff
+    assert expected_second_header in parsed.normalized_diff
     assert declared_header not in parsed.normalized_diff
     assert parsed.files[0].removed_lines == ("old", "old_two")
     assert parsed.files[0].added_lines == ("new", "extra", "new_two")
@@ -378,9 +418,38 @@ def test_multi_hunk_mismatched_counts_are_recounted_strictly(
         repository_root=checkout,
     )
     assert "@@ -10,3 +10,4 @@" in validated.unified_diff
+    assert expected_second_header in validated.unified_diff
     assert validated.lines_changed == 5
     assert validated.diff_sha256 == sha256_text(validated.unified_diff)
     assert validated.diff_sha256 != sha256_text(diff)
+
+
+def test_multi_hunk_cumulative_new_start_offsets_stay_consistent() -> None:
+    diff = (
+        "diff --git a/app/charges.py b/app/charges.py\n"
+        "--- a/app/charges.py\n"
+        "+++ b/app/charges.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        " ctx\n"
+        "-old\n"
+        "+new\n"
+        "+more\n"
+        "@@ -20,1 +21,1 @@\n"
+        "-x\n"
+        "+y\n"
+        "@@ -40,1 +41,1 @@\n"
+        "-a\n"
+        "+b\n"
+    )
+    parsed = parse_unified_diff(diff)
+    normalized = parsed.normalized_diff
+
+    # Hunk 1: old 2/new 3 (declared 1/1) => new_start delta +2 for later hunks.
+    # Hunk 2 body is valid 1/1, so only its new_start shifts: 21 -> 23.
+    # Hunk 3 keeps the cumulative +2 delta: 41 -> 43.
+    assert "@@ -1,2 +1,3 @@" in normalized
+    assert "@@ -20,1 +23,1 @@" in normalized
+    assert "@@ -40,1 +43,1 @@" in normalized
 
 
 def test_multi_hunk_hunk_header_with_section_heading_is_preserved() -> None:
@@ -389,28 +458,50 @@ def test_multi_hunk_hunk_header_with_section_heading_is_preserved() -> None:
     assert "@@ -10,3 +10,4 @@ def charge(amount):" in parsed.normalized_diff
 
 
-def test_single_hunk_count_mismatches_still_raise_clear_diff_error() -> None:
-    too_many = (
+@pytest.mark.parametrize(
+    ("declared_header", "expected_header", "body"),
+    [
+        (
+            "@@ -1,1 +1,1 @@",
+            "@@ -1,1 +1,2 @@",
+            "-old\n+new\n+extra\n",
+        ),
+        (
+            "@@ -1,5 +1,6 @@",
+            "@@ -1,2 +1,2 @@",
+            " context\n-old\n+new\n",
+        ),
+        (
+            "@@ -1,4 +1,2 @@",
+            "@@ -1,1 +1,1 @@",
+            "-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n",
+        ),
+    ],
+)
+def test_single_hunk_mismatched_counts_are_normalized_before_validation(
+    checkout: Path,
+    declared_header: str,
+    expected_header: str,
+    body: str,
+) -> None:
+    diff = (
         "diff --git a/app/charges.py b/app/charges.py\n"
         "--- a/app/charges.py\n"
         "+++ b/app/charges.py\n"
-        "@@ -1 +1 @@\n"
-        "-old\n"
-        "+new\n"
-        "+extra\n"
+        f"{declared_header}\n"
+        f"{body}"
     )
-    with pytest.raises(DiffSyntaxError, match="unexpected line in diff"):
-        parse_unified_diff(too_many)
+    parsed = parse_unified_diff(diff)
+    assert expected_header in parsed.normalized_diff
+    assert declared_header not in parsed.normalized_diff
 
-    too_few = (
-        "diff --git a/app/charges.py b/app/charges.py\n"
-        "--- a/app/charges.py\n"
-        "+++ b/app/charges.py\n"
-        "@@ -1,2 +1,2 @@\n"
-        " context\n"
+    validated = validate_patch_proposal(
+        _proposal(diff=diff, target_files=["app/charges.py"]),
+        checkout,
+        repository_root=checkout,
     )
-    with pytest.raises(DiffSyntaxError, match="hunk line counts do not match"):
-        parse_unified_diff(too_few)
+    assert expected_header in validated.unified_diff
+    assert validated.diff_sha256 == sha256_text(validated.unified_diff)
 
 
 def test_new_files_only_allowed_under_tests(checkout: Path) -> None:

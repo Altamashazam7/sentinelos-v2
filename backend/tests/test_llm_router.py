@@ -8,8 +8,9 @@ import json
 import logging
 import os
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
@@ -39,6 +40,7 @@ from app.services.llm_router import (  # noqa: E402
     LLMUnavailableError,
     estimate_cost_usd,
     extract_response_content,
+    extract_retry_after_seconds,
     extract_status_code,
     extract_token_usage,
     is_response_format_rejection,
@@ -213,6 +215,8 @@ def build_router(
     max_attempts_per_model: int = 3,
     backoff_base_seconds: float = 0.5,
     backoff_max_seconds: float = 8.0,
+    retry_after_max_seconds: float | None = None,
+    random_fn: Any = None,
 ) -> tuple[LLMRouter, list[float]]:
     delays: list[float] = []
 
@@ -229,6 +233,8 @@ def build_router(
         max_attempts_per_model=max_attempts_per_model,
         backoff_base_seconds=backoff_base_seconds,
         backoff_max_seconds=backoff_max_seconds,
+        retry_after_max_seconds=retry_after_max_seconds,
+        random_fn=random_fn if random_fn is not None else (lambda: 0.0),
     )
     return router, delays
 
@@ -381,6 +387,20 @@ class StatusError(Exception):
         self.status_code = status_code
 
 
+class HeaderStatusError(StatusError):
+    def __init__(
+        self,
+        message: str,
+        status_code: int,
+        headers: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code)
+        self.response = SimpleNamespace(
+            status_code=status_code,
+            headers=headers or {},
+        )
+
+
 def test_transient_error_classification_and_status_extraction() -> None:
     rate_limited = litellm.RateLimitError(
         message="slow down", model="gpt-4o-mini", llm_provider="openai"
@@ -420,6 +440,37 @@ def test_transient_error_classification_and_status_extraction() -> None:
     assert is_transient_error(wrapped_status) is True
 
 
+def test_extract_retry_after_supports_headers_dates_and_invalid_values() -> None:
+    assert extract_retry_after_seconds(HeaderStatusError("slow", 429, {"Retry-After": "7"})) == 7.0
+    assert (
+        extract_retry_after_seconds(HeaderStatusError("slow", 429, {"retry-after": "1.5"})) == 1.5
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    future = now + timedelta(seconds=5)
+    http_date = future.strftime("%a, %d %b %Y %H:%M:%S GMT")
+    assert extract_retry_after_seconds(
+        HeaderStatusError("slow", 429, {"Retry-After": http_date}), now=now
+    ) == pytest.approx(5.0)
+
+    direct = StatusError("slow", 429)
+    direct.headers = {"Retry-After": "3"}  # type: ignore[attr-defined]
+    assert extract_retry_after_seconds(direct) == 3.0
+
+    wrapped = RuntimeError("wrapper")
+    wrapped.__cause__ = HeaderStatusError("slow", 503, {"Retry-After": "2"})
+    assert extract_retry_after_seconds(wrapped) == 2.0
+
+    assert extract_retry_after_seconds(StatusError("busy", 503)) is None
+    assert (
+        extract_retry_after_seconds(HeaderStatusError("slow", 429, {"Retry-After": "nonsense"}))
+        is None
+    )
+    assert extract_retry_after_seconds(HeaderStatusError("slow", 429, {"Retry-After": "-4"})) == 0.0
+    assert (
+        extract_retry_after_seconds(HeaderStatusError("slow", 429, {"Retry-After": "nan"})) is None
+    )
+
+
 def test_router_constructor_rejects_unbounded_configuration() -> None:
     with pytest.raises(ValueError, match="max_attempts_per_model"):
         LLMRouter(max_attempts_per_model=0)
@@ -429,6 +480,10 @@ def test_router_constructor_rejects_unbounded_configuration() -> None:
         LLMRouter(backoff_max_seconds=-1.0)
     with pytest.raises(ValueError, match="timeout_seconds"):
         LLMRouter(timeout_seconds=0)
+    with pytest.raises(ValueError, match="retry_after_max_seconds"):
+        LLMRouter(retry_after_max_seconds=-1.0)
+    with pytest.raises(ValueError, match="jitter_fraction"):
+        LLMRouter(jitter_fraction=1.5)
 
 
 # ===========================================================================
@@ -961,6 +1016,102 @@ async def test_429_is_retried_with_bounded_exponential_backoff_then_succeeds(
     assert len(rows) == 1
     assert rows[0].cost_usd == pytest.approx(0.01)
     assert trace_bodies(hook.last_batch)[0]["metadata"]["attempts"] == 3
+
+
+async def test_429_retry_after_header_is_honored_and_capped(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    settings = make_settings(monkeypatch, llm_model="openai/gpt-4o-mini")
+    rate_limited = HeaderStatusError("slow down", 429, {"Retry-After": "120"})
+    completion = FakeCompletion(
+        [rate_limited, rate_limited, make_response(valid_payload(), cost=0.01)]
+    )
+    telemetry, _ = make_telemetry(settings)
+    router, delays = build_router(
+        settings,
+        session_factory,
+        completion,
+        telemetry,
+        max_attempts_per_model=3,
+        backoff_base_seconds=0.5,
+        backoff_max_seconds=1.0,
+        retry_after_max_seconds=2.0,
+    )
+
+    result = await router.complete_json("diagnose", "s", "u", Diagnosis, org)
+
+    assert result.attempts == 3
+    assert delays == [2.0, 2.0]
+    assert completion.models_called == ["openai/gpt-4o-mini"] * 3
+
+
+async def test_retry_delay_uses_bounded_jittered_exponential_backoff_for_5xx(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    settings = make_settings(monkeypatch, llm_model="openai/gpt-4o-mini")
+    unavailable = StatusError("upstream unavailable", 503)
+    completion = FakeCompletion(
+        [unavailable, unavailable, make_response(valid_payload(), cost=0.01)]
+    )
+    telemetry, _ = make_telemetry(settings)
+    router, delays = build_router(
+        settings,
+        session_factory,
+        completion,
+        telemetry,
+        max_attempts_per_model=3,
+        backoff_base_seconds=2.0,
+        backoff_max_seconds=3.0,
+        random_fn=lambda: 1.0,
+    )
+
+    result = await router.complete_json("diagnose", "s", "u", Diagnosis, org)
+
+    assert result.attempts == 3
+    # Raw bounded backoff is [2.0, 3.0]; with 25% jitter at sample=1.0 -> [1.5, 2.25].
+    assert delays == [pytest.approx(1.5), pytest.approx(2.25)]
+    assert all(delay > 0 for delay in delays)
+
+
+async def test_provider_error_redacts_custom_api_key_and_prompt_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    org: Organization,
+) -> None:
+    api_key = "custom-provider-secret-key-98765"
+    settings = make_settings(monkeypatch, llm_model="openai/gpt-4o-mini", api_key=api_key)
+    system_prompt = "SYSTEM_SOURCE_EVIDENCE_SENTINEL_12345"
+    user_prompt = "USER_PROMPT_PAYLOAD_SENTINEL_67890"
+    provider_error = StatusError(
+        f"bad request for key {api_key} while handling {user_prompt} and {system_prompt}",
+        401,
+    )
+    completion = FakeCompletion([provider_error])
+    telemetry, _ = make_telemetry(settings)
+    router, delays = build_router(
+        settings,
+        session_factory,
+        completion,
+        telemetry,
+        max_attempts_per_model=1,
+    )
+
+    with pytest.raises(LLMUnavailableError) as excinfo:
+        await router.complete_json("diagnose", system_prompt, user_prompt, Diagnosis, org)
+
+    failure = excinfo.value.failures[0]
+    assert delays == []
+    assert api_key not in failure.message
+    assert user_prompt not in failure.message
+    assert system_prompt not in failure.message
+    assert "[REDACTED:API_KEY]" in failure.message
+    assert "[REDACTED:PROMPT]" in failure.message
+    for raw in (api_key, user_prompt, system_prompt):
+        assert raw not in str(excinfo.value)
 
 
 async def test_429_exhaustion_falls_back_to_next_configured_model(

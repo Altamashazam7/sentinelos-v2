@@ -277,19 +277,10 @@ class _FileSection:
         "added_lines",
         "has_new",
         "has_old",
-        "hunk_header_index",
-        "hunk_new_actual",
-        "hunk_new_start",
-        "hunk_old_actual",
-        "hunk_old_start",
-        "hunk_trailing",
         "hunks",
-        "in_hunk",
         "new_path",
-        "new_remaining",
+        "new_start_delta",
         "old_path",
-        "old_remaining",
-        "overrun",
         "removed_lines",
     )
 
@@ -299,18 +290,9 @@ class _FileSection:
         self.has_old = False
         self.has_new = False
         self.hunks = 0
-        self.in_hunk = False
-        self.old_remaining = 0
-        self.new_remaining = 0
+        self.new_start_delta = 0
         self.added_lines: list[str] = []
         self.removed_lines: list[str] = []
-        self.hunk_header_index = -1
-        self.hunk_old_start = 0
-        self.hunk_new_start = 0
-        self.hunk_old_actual = 0
-        self.hunk_new_actual = 0
-        self.hunk_trailing = ""
-        self.overrun = False
 
 
 def _render_hunk_header(
@@ -324,44 +306,30 @@ def _render_hunk_header(
     return f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{trailing}"
 
 
-def _is_hunk_body_line(line: str) -> bool:
+def _starts_new_file_section(lines: list[str], index: int) -> bool:
+    """True when ``index`` begins a new file section (never a hunk body line)."""
+
+    line = lines[index]
+    if line.startswith("diff --git "):
+        return True
     return (
-        line.startswith(" ")
-        or line.startswith("+")
-        or line.startswith("-")
-        or line.startswith("\\ No newline at end of file")
+        line.startswith("--- ") and index + 1 < len(lines) and lines[index + 1].startswith("+++ ")
     )
-
-
-def _next_hunk_header_index(lines: list[str], start: int) -> int | None:
-    """Return the next valid ``@@`` boundary index before any file-section boundary."""
-
-    index = start
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("@@"):
-            return index if _HUNK_HEADER_RE.match(line) is not None else None
-        if line.startswith("diff --git ") or line.startswith("+++ "):
-            return None
-        if (
-            line.startswith("--- ")
-            and index + 1 < len(lines)
-            and lines[index + 1].startswith("+++ ")
-        ):
-            return None
-        if line != "" and not _is_hunk_body_line(line):
-            return None
-        index += 1
-    return None
 
 
 def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
     """Parse and strictly validate a unified diff.
 
-    Supports multi-file ``git diff`` output as well as plain unified diffs with
-    ``---``/``+++`` headers and one or more ``@@`` hunks. Binary patches, missing
-    headers, malformed hunk headers and hunk line-count mismatches raise
-    :class:`DiffSyntaxError`.
+    Hunk line counts are normalized deterministically from the actual body lines
+    (`` ``, ``-``, ``+``; ``\\ No newline at end of file`` markers are ignored)
+    before any count check, so a structurally valid hunk with a miscounted header
+    is repaired instead of being rejected. For later hunks in the same file, the
+    ``new_start`` offset is shifted by the cumulative difference between declared
+    and actual ``new_count`` of earlier hunks so multi-hunk offsets stay
+    consistent after recounting. All structural/security checks remain strict:
+    binary patches, missing/invalid ``---``/``+++`` headers, malformed ``@@``
+    headers, invalid body line prefixes, path traversal, empty diffs and empty
+    hunks raise :class:`DiffSyntaxError`.
     """
 
     if not isinstance(diff, str) or not diff.strip():
@@ -385,8 +353,6 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             raise fail("file section is missing ---/+++ headers")
         if current.hunks < 1:
             raise fail("file section has no @@ hunk header")
-        if current.old_remaining != 0 or current.new_remaining != 0:
-            raise fail("hunk line counts do not match the declared header")
         if current.old_path is None and current.new_path is None:
             raise fail("file section does not identify a path")
         sections.append(current)
@@ -396,59 +362,6 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
     while index < len(lines):
         line = lines[index]
 
-        # Inside a hunk body while declared counts remain (or absorbing overrun lines).
-        if current is not None and current.in_hunk:
-            if current.old_remaining == 0 and current.new_remaining == 0 and not current.overrun:
-                current.in_hunk = False
-            elif line.startswith("@@"):
-                # A new hunk header appeared before the previous header's declared
-                # counts were satisfied (or while absorbing extra body lines). Treat
-                # the new @@ as the structural boundary and rewrite the previous
-                # header with the exact counts observed in its body lines.
-                if _HUNK_HEADER_RE.match(line) is None:
-                    raise fail("invalid hunk header syntax")
-                if current.hunk_old_actual == 0 and current.hunk_new_actual == 0:
-                    raise fail("hunk body has no lines")
-                lines[current.hunk_header_index] = _render_hunk_header(
-                    old_start=current.hunk_old_start,
-                    old_count=current.hunk_old_actual,
-                    new_start=current.hunk_new_start,
-                    new_count=current.hunk_new_actual,
-                    trailing=current.hunk_trailing,
-                )
-                current.in_hunk = False
-                current.overrun = False
-                current.old_remaining = 0
-                current.new_remaining = 0
-                continue
-            else:
-                if line.startswith("\\ No newline at end of file"):
-                    index += 1
-                    continue
-                tag = line[:1]
-                if tag == " " or line == "":
-                    current.hunk_old_actual += 1
-                    current.hunk_new_actual += 1
-                    if not current.overrun:
-                        current.old_remaining -= 1
-                        current.new_remaining -= 1
-                elif tag == "-":
-                    current.hunk_old_actual += 1
-                    if not current.overrun:
-                        current.old_remaining -= 1
-                    current.removed_lines.append(line[1:])
-                elif tag == "+":
-                    current.hunk_new_actual += 1
-                    if not current.overrun:
-                        current.new_remaining -= 1
-                    current.added_lines.append(line[1:])
-                else:
-                    raise fail(f"invalid hunk line prefix: {line[:40]!r}")
-                if not current.overrun and (current.old_remaining < 0 or current.new_remaining < 0):
-                    raise fail("hunk body exceeds declared line counts")
-                index += 1
-                continue
-
         if line.startswith("diff --git "):
             finalize_section()
             current = _FileSection()
@@ -456,7 +369,7 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             continue
 
         if line.startswith("--- "):
-            if current is not None and (current.has_old or current.has_new):
+            if current is not None and (current.has_old or current.has_new or current.hunks > 0):
                 finalize_section()
             if current is None:
                 current = _FileSection()
@@ -483,24 +396,86 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             match = _HUNK_HEADER_RE.match(line)
             if match is None:
                 raise fail("invalid hunk header syntax")
-            old_start = int(match.group("old_start"))
-            old_count = int(match.group("old_count") or 1)
-            new_start = int(match.group("new_start"))
-            new_count = int(match.group("new_count") or 1)
+
+            declared_old_start = int(match.group("old_start"))
+            declared_old_count = int(match.group("old_count") or 1)
+            declared_new_start = int(match.group("new_start"))
+            declared_new_count = int(match.group("new_count") or 1)
+            trailing = match.group("trailing") or ""
+
+            header_index = index
+            cursor = index + 1
+            old_actual = 0
+            new_actual = 0
+            hunk_added: list[str] = []
+            hunk_removed: list[str] = []
+
+            while cursor < len(lines):
+                body_line = lines[cursor]
+                if body_line.startswith("@@"):
+                    if _HUNK_HEADER_RE.match(body_line) is None:
+                        raise fail("invalid hunk header syntax")
+                    break
+                if _starts_new_file_section(lines, cursor):
+                    break
+                if body_line.startswith("\\ No newline at end of file"):
+                    if old_actual == 0 and new_actual == 0:
+                        raise fail("no-newline marker without a hunk body line")
+                    cursor += 1
+                    continue
+                if body_line == "":
+                    # Allow a blank separator only before the next structural
+                    # boundary; a blank line without a leading space is not a
+                    # valid context line inside a hunk body.
+                    next_index = cursor + 1
+                    if (
+                        next_index >= len(lines)
+                        or lines[next_index].startswith("@@")
+                        or _starts_new_file_section(lines, next_index)
+                    ):
+                        break
+                    raise fail("invalid hunk line prefix: ''")
+                tag = body_line[:1]
+                if tag == " ":
+                    old_actual += 1
+                    new_actual += 1
+                elif tag == "-":
+                    old_actual += 1
+                    hunk_removed.append(body_line[1:])
+                elif tag == "+":
+                    new_actual += 1
+                    hunk_added.append(body_line[1:])
+                else:
+                    if body_line.startswith(("Binary files ", "GIT binary patch")):
+                        raise fail("binary diffs are not allowed")
+                    raise fail(f"invalid hunk line prefix: {body_line[:40]!r}")
+                cursor += 1
+
+            if old_actual == 0 and new_actual == 0:
+                raise fail("hunk body has no lines")
+
+            adjusted_new_start = declared_new_start + current.new_start_delta
+            if adjusted_new_start < 0:
+                raise fail("normalized hunk new_start is negative")
+
+            if (
+                old_actual != declared_old_count
+                or new_actual != declared_new_count
+                or adjusted_new_start != declared_new_start
+            ):
+                lines[header_index] = _render_hunk_header(
+                    old_start=declared_old_start,
+                    old_count=old_actual,
+                    new_start=adjusted_new_start,
+                    new_count=new_actual,
+                    trailing=trailing,
+                )
+
             current.hunks += 1
-            current.old_remaining = old_count
-            current.new_remaining = new_count
-            current.hunk_header_index = index
-            current.hunk_old_start = old_start
-            current.hunk_new_start = new_start
-            current.hunk_old_actual = 0
-            current.hunk_new_actual = 0
-            current.hunk_trailing = match.group("trailing") or ""
-            current.overrun = False
-            current.in_hunk = True
-            if old_count == 0 and new_count == 0:
-                current.in_hunk = False
-            index += 1
+            current.new_start_delta += new_actual - declared_new_count
+            current.added_lines.extend(hunk_added)
+            current.removed_lines.extend(hunk_removed)
+            index = cursor
             continue
 
         if line.startswith("\\ No newline at end of file"):
@@ -513,20 +488,6 @@ def parse_unified_diff(diff: str) -> ParsedUnifiedDiff:
             if current is None:
                 current = _FileSection()
             index += 1
-            continue
-
-        # A completed hunk's body may contain more lines than its header declared.
-        # Only absorb them when a following valid ``@@`` header proves the boundary
-        # within the same file section; the header is then rewritten with exact counts.
-        if (
-            current is not None
-            and not current.in_hunk
-            and current.hunks >= 1
-            and _is_hunk_body_line(line)
-            and _next_hunk_header_index(lines, index + 1) is not None
-        ):
-            current.in_hunk = True
-            current.overrun = True
             continue
 
         if not line.strip():

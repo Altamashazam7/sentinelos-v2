@@ -27,11 +27,13 @@ import asyncio
 import json
 import logging
 import math
+import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 from uuid import UUID
 
@@ -55,6 +57,8 @@ MAX_ERROR_CHARS = 600
 MAX_REPAIR_ERROR_CHARS = 2000
 MAX_REPAIR_DRAFT_CHARS = 12_000
 MAX_REPAIR_ERRORS = 20
+DEFAULT_RETRY_AFTER_MAX_SECONDS = 15.0
+DEFAULT_JITTER_FRACTION = 0.25
 
 TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 425, 429})
 
@@ -485,8 +489,114 @@ def is_transient_error(exc: BaseException, *, _depth: int = 0) -> bool:
     return False
 
 
-def _describe_exception(exc: BaseException) -> str:
-    detail = scrub_text(str(exc)).strip()
+def _header_value(headers: Any, name: str) -> Any:
+    if headers is None:
+        return None
+    target = name.lower()
+    if isinstance(headers, Mapping):
+        for key, value in headers.items():
+            if str(key).lower() == target:
+                return value
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        for candidate in (name, name.lower(), name.upper()):
+            try:
+                value = getter(candidate)
+            except Exception:
+                value = None
+            if value is not None:
+                return value
+    return None
+
+
+def _parse_retry_after_value(raw: Any, *, now: datetime) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        numeric = float(raw)
+        if not math.isfinite(numeric):
+            return None
+        return max(0.0, numeric)
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        numeric = float(text)
+    except ValueError:
+        pass
+    else:
+        if not math.isfinite(numeric):
+            return None
+        return max(0.0, numeric)
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return max(0.0, (parsed - now).total_seconds())
+
+
+def extract_retry_after_seconds(
+    exc: BaseException,
+    *,
+    now: datetime | None = None,
+    _depth: int = 0,
+) -> float | None:
+    """Best-effort seconds from a provider ``Retry-After`` header (numeric or HTTP-date)."""
+
+    current_now = now or datetime.now(UTC)
+    response = getattr(exc, "response", None)
+    for source in (exc, response):
+        if source is None:
+            continue
+        direct = getattr(source, "retry_after", None)
+        parsed = _parse_retry_after_value(direct, now=current_now)
+        if parsed is not None:
+            return parsed
+        headers = getattr(source, "headers", None)
+        if headers is None and isinstance(source, Mapping):
+            headers = source.get("headers")
+            if headers is None:
+                headers = source
+        parsed = _parse_retry_after_value(_header_value(headers, "retry-after"), now=current_now)
+        if parsed is not None:
+            return parsed
+    if _depth < 3:
+        for attr in ("__cause__", "__context__"):
+            nested = getattr(exc, attr, None)
+            if isinstance(nested, BaseException) and nested is not exc:
+                parsed = extract_retry_after_seconds(nested, now=current_now, _depth=_depth + 1)
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _redact_sensitive(
+    text: str,
+    *,
+    api_key: str | None = None,
+    prompt_contents: Sequence[str] = (),
+) -> str:
+    cleaned = scrub_text(text)
+    if api_key and len(api_key) >= 4:
+        cleaned = cleaned.replace(api_key, "[REDACTED:API_KEY]")
+    for prompt in prompt_contents:
+        if isinstance(prompt, str) and len(prompt) >= 8:
+            cleaned = cleaned.replace(prompt, "[REDACTED:PROMPT]")
+    return cleaned
+
+
+def _describe_exception(
+    exc: BaseException,
+    *,
+    api_key: str | None = None,
+    prompt_contents: Sequence[str] = (),
+) -> str:
+    detail = _redact_sensitive(str(exc), api_key=api_key, prompt_contents=prompt_contents).strip()
     described = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     return described[:MAX_ERROR_CHARS]
 
@@ -584,9 +694,12 @@ class LLMRouter:
         cost_calculator: CostCalculator | None = None,
         sleep_fn: SleepFunction | None = None,
         max_attempts_per_model: int = 3,
-        backoff_base_seconds: float = 0.5,
-        backoff_max_seconds: float = 8.0,
+        backoff_base_seconds: float = 1.0,
+        backoff_max_seconds: float = 15.0,
         timeout_seconds: float | None = None,
+        retry_after_max_seconds: float | None = None,
+        jitter_fraction: float = DEFAULT_JITTER_FRACTION,
+        random_fn: Callable[[], float] | None = None,
     ) -> None:
         if max_attempts_per_model < 1:
             raise ValueError("max_attempts_per_model must be >= 1")
@@ -596,6 +709,10 @@ class LLMRouter:
             raise ValueError("backoff_max_seconds must be >= 0")
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be > 0")
+        if retry_after_max_seconds is not None and retry_after_max_seconds < 0:
+            raise ValueError("retry_after_max_seconds must be >= 0")
+        if not 0.0 <= jitter_fraction <= 1.0:
+            raise ValueError("jitter_fraction must be between 0 and 1")
         self._settings = settings
         self._session_factory = session_factory
         self._completion_fn = completion_fn
@@ -606,6 +723,9 @@ class LLMRouter:
         self._backoff_base_seconds = backoff_base_seconds
         self._backoff_max_seconds = backoff_max_seconds
         self._timeout_seconds = timeout_seconds
+        self._retry_after_max_seconds = retry_after_max_seconds
+        self._jitter_fraction = jitter_fraction
+        self._random_fn = random_fn or random.random
         self._response_format_unsupported_models: set[str] = set()
 
     def _resolve_timeout_seconds(self, settings: Settings) -> float:
@@ -613,6 +733,11 @@ class LLMRouter:
             return self._timeout_seconds
         configured = float(settings.llm_timeout_seconds)
         return configured if configured > 0 else 60.0
+
+    def _resolve_retry_after_max_seconds(self, settings: Settings) -> float:
+        if self._retry_after_max_seconds is not None:
+            return max(0.0, float(self._retry_after_max_seconds))
+        return max(0.0, float(settings.llm_retry_after_max_seconds))
 
     # -- outbound invocation -------------------------------------------------
     def _build_provider_kwargs(
@@ -682,10 +807,31 @@ class LLMRouter:
             return 0.0
 
     def _backoff_delay(self, failed_attempt: int) -> float:
-        if self._backoff_base_seconds <= 0:
+        if self._backoff_base_seconds <= 0 or self._backoff_max_seconds <= 0:
             return 0.0
         raw = self._backoff_base_seconds * (2 ** max(0, failed_attempt - 1))
-        return min(self._backoff_max_seconds, raw)
+        bounded = min(self._backoff_max_seconds, raw)
+        if self._jitter_fraction <= 0:
+            return bounded
+        sample = self._random_fn()
+        if not isinstance(sample, (int, float)) or not math.isfinite(float(sample)):
+            sample = 0.0
+        sample = min(1.0, max(0.0, float(sample)))
+        return bounded * (1.0 - self._jitter_fraction * sample)
+
+    def _retry_delay(
+        self,
+        exc: BaseException,
+        failed_attempt: int,
+        *,
+        retry_after_max_seconds: float,
+    ) -> float:
+        delay = self._backoff_delay(failed_attempt)
+        retry_after = extract_retry_after_seconds(exc)
+        if retry_after is not None:
+            capped = min(retry_after, max(0.0, retry_after_max_seconds))
+            delay = max(delay, capped)
+        return delay
 
     async def _record_usage(
         self,
@@ -726,7 +872,14 @@ class LLMRouter:
 
     @staticmethod
     def _model_failed(
-        model: str, provider: str, attempts: int, exc: BaseException
+        model: str,
+        provider: str,
+        attempts: int,
+        exc: BaseException,
+        *,
+        api_key: str | None = None,
+        prompt_contents: Sequence[str] = (),
+        include_detail: bool = True,
     ) -> _ModelCallFailed:
         return _ModelCallFailed(
             ModelCallFailure(
@@ -735,7 +888,15 @@ class LLMRouter:
                 attempts=attempts,
                 error_type=type(exc).__name__,
                 status_code=extract_status_code(exc),
-                message=_describe_exception(exc),
+                message=(
+                    _describe_exception(
+                        exc,
+                        api_key=api_key,
+                        prompt_contents=prompt_contents,
+                    )
+                    if include_detail
+                    else ""
+                ),
             )
         )
 
@@ -748,12 +909,16 @@ class LLMRouter:
         zero_prompt_logging: bool,
         api_key: str | None,
         timeout_seconds: float,
+        retry_after_max_seconds: float,
         org_id: UUID,
         incident_id: UUID | None,
     ) -> _CallOutcome:
         attempts = 0
         last_exc: Exception | None = None
         sleep_fn = self._sleep_fn or asyncio.sleep
+        prompt_contents = tuple(
+            str(message.get("content", "")) for message in messages if message.get("content")
+        )
         for attempt_index in range(1, self._max_attempts_per_model + 1):
             attempts = attempt_index
             request_messages = [
@@ -772,10 +937,22 @@ class LLMRouter:
             except Exception as exc:
                 last_exc = exc
                 if not is_transient_error(exc):
-                    raise self._model_failed(model, provider, attempts, exc) from exc
+                    raise self._model_failed(
+                        model,
+                        provider,
+                        attempts,
+                        exc,
+                        api_key=api_key,
+                        prompt_contents=prompt_contents,
+                        include_detail=not zero_prompt_logging,
+                    ) from exc
                 if attempt_index >= self._max_attempts_per_model:
                     break
-                delay = self._backoff_delay(attempt_index)
+                delay = self._retry_delay(
+                    exc,
+                    attempt_index,
+                    retry_after_max_seconds=retry_after_max_seconds,
+                )
                 if delay > 0:
                     await sleep_fn(delay)
             else:
@@ -800,7 +977,15 @@ class LLMRouter:
                     attempts=attempts,
                 )
         if last_exc is not None:
-            raise self._model_failed(model, provider, attempts, last_exc) from last_exc
+            raise self._model_failed(
+                model,
+                provider,
+                attempts,
+                last_exc,
+                api_key=api_key,
+                prompt_contents=prompt_contents,
+                include_detail=not zero_prompt_logging,
+            ) from last_exc
         raise _ModelCallFailed(
             ModelCallFailure(
                 model=model,
@@ -857,6 +1042,7 @@ class LLMRouter:
         ]
         api_key = settings.llm_api_key.get_secret_value().strip() or None
         timeout_seconds = self._resolve_timeout_seconds(settings)
+        retry_after_max_seconds = self._resolve_retry_after_max_seconds(settings)
         started = time.perf_counter()
 
         total_prompt_tokens = 0
@@ -886,6 +1072,7 @@ class LLMRouter:
                         zero_prompt_logging=zero_prompt_logging,
                         api_key=api_key,
                         timeout_seconds=timeout_seconds,
+                        retry_after_max_seconds=retry_after_max_seconds,
                         org_id=org_id,
                         incident_id=incident_uuid,
                     )
