@@ -22,7 +22,6 @@ from app.models import SandboxProvider
 from app.pipeline.orchestrator import SandboxRunRequest, SandboxUnavailableError
 from app.services.sandbox import (
     DAYTONA_DEFAULT_IMAGE,
-    DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST,
     PYTHON_REQUIREMENTS_FILES,
     DaytonaSandbox,
     HardenedDockerSandbox,
@@ -1765,7 +1764,7 @@ def _daytona_runner(
     )
 
 
-async def test_daytona_dependency_bootstrap_restricts_network_and_runs_once(
+async def test_daytona_dependency_bootstrap_omits_domain_allow_list_and_runs_once(
     checkout: Path,
 ) -> None:
     (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
@@ -1812,7 +1811,7 @@ async def test_daytona_dependency_bootstrap_restricts_network_and_runs_once(
         "python3 -m pip install --quiet --disable-pip-version-check -r requirements.txt",
     ]
     params = client.created_params[0]
-    assert getattr(params, "domain_allow_list", None) == DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST
+    assert getattr(params, "domain_allow_list", None) is None
     assert getattr(params, "network_block_all", None) is None
     assert client.events == ["create", "stop", "delete"]
     assert active_sandbox_counts() == {}

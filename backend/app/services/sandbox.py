@@ -80,10 +80,6 @@ DOCKER_TMPFS_WORKSPACE = "/workspace:rw,nosuid,nodev,size=256m,mode=1777"
 CLEANUP_TIMEOUT_SECONDS = 10.0
 
 DAYTONA_DEFAULT_IMAGE = "python:3.12-slim"
-# Daytona network allow-list used only when Python dependency bootstrap is
-# planned inside the disposable sandbox: package indexes/CDN only, never open
-# egress. Without dependency installs the sandbox blocks all network access.
-DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST = "pypi.org,files.pythonhosted.org,pypi.python.org"
 PYTHON_PROJECT_FILES: tuple[str, ...] = ("pyproject.toml", "setup.py")
 PYTHON_REQUIREMENTS_FILES: tuple[str, ...] = (
     "requirements.txt",
@@ -1203,12 +1199,12 @@ class DaytonaSandbox:
             and _normalize_language(request.language) == "python"
             and detect_python_dependency_plan(Path(request.checkout)).has_dependencies
         )
-        if installs_python_dependencies:
-            # Restrict egress to package indexes during this disposable run;
-            # never grant unrestricted network access.
-            kwargs["domain_allow_list"] = DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST
-        else:
+        if not installs_python_dependencies:
             kwargs["network_block_all"] = True
+        # When dependency bootstrap is needed, omit both network_block_all and
+        # domain_allow_list. Some Daytona tiers enforce network policy at the
+        # platform level and reject sandbox-level domainAllowList overrides;
+        # pip then uses whatever tier-level egress the account provides.
         if self.snapshot:
             try:
                 import warnings
