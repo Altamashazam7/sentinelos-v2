@@ -22,14 +22,18 @@ from app.models import SandboxProvider
 from app.pipeline.orchestrator import SandboxRunRequest, SandboxUnavailableError
 from app.services.sandbox import (
     DAYTONA_DEFAULT_IMAGE,
+    DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST,
+    PYTHON_REQUIREMENTS_FILES,
     DaytonaSandbox,
     HardenedDockerSandbox,
+    PythonDependencyPlan,
     SandboxConcurrencyError,
     SandboxInputError,
     active_sandbox_counts,
     build_existing_command,
     build_regression_command,
     create_sandbox_runner,
+    detect_python_dependency_plan,
     reset_sandbox_concurrency_state,
     resolve_sandbox_timeout_seconds,
 )
@@ -175,10 +179,15 @@ def _docker_runner(
     *,
     timeout_seconds: float = 5.0,
     max_concurrent_sandboxes: int | None = None,
+    install_deps: bool = True,
+    install_timeout_seconds: float = 120.0,
 ) -> HardenedDockerSandbox:
     settings = Settings(
+        _env_file=None,
         sandbox_provider="docker",
         sentinelos_docker_image="sentinel-os-sandbox:latest",
+        sandbox_install_deps=install_deps,
+        sandbox_install_timeout_seconds=install_timeout_seconds,
     )
     return HardenedDockerSandbox(
         settings=settings,
@@ -1307,6 +1316,604 @@ async def test_docker_sandbox_timeout_uses_settings_and_request_override(
     override_args = override_executor.calls[0]
     assert override_args[override_args.index("sleep") + 1] == "95"
     assert 80.0 < override_executor.timeouts[0] <= 90.0
+
+
+# ===========================================================================
+# Python dependency bootstrap (inside disposable sandbox only)
+# ===========================================================================
+def _docker_exec_python_argv(args: list[str]) -> list[str]:
+    index = args.index("python3")
+    return args[index:]
+
+
+def test_python_dependency_plan_detects_manifests_in_fixed_order(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    for name in (
+        "setup.py",
+        "pyproject.toml",
+        "test-requirements.txt",
+        "requirements.txt",
+        "requirements-dev.txt",
+    ):
+        (root / name).write_text("# present\n", encoding="utf-8")
+
+    plan = detect_python_dependency_plan(root)
+
+    assert plan.project_file == "pyproject.toml"
+    assert plan.requirements_files == PYTHON_REQUIREMENTS_FILES
+    steps = plan.install_steps()
+    assert [step.label for step in steps] == [
+        "editable install (pyproject.toml)",
+        "requirements install (requirements.txt)",
+        "requirements install (requirements-dev.txt)",
+        "requirements install (test-requirements.txt)",
+    ]
+    assert [command.argv for command in steps[0].commands] == [
+        (
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "-e",
+            ".",
+        ),
+        (
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "--no-build-isolation",
+            "-e",
+            ".",
+        ),
+    ]
+    assert steps[1].commands[0].argv[-2:] == ("-r", "requirements.txt")
+    assert steps[2].commands[0].argv[-2:] == ("-r", "requirements-dev.txt")
+    assert steps[3].commands[0].argv[-2:] == ("-r", "test-requirements.txt")
+
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "setup.py").write_text("# legacy\n", encoding="utf-8")
+    legacy_plan = detect_python_dependency_plan(legacy)
+    assert legacy_plan.project_file == "setup.py"
+    assert legacy_plan.requirements_files == ()
+    legacy_steps = legacy_plan.install_steps()
+    assert len(legacy_steps) == 1
+    assert legacy_steps[0].commands[0].argv[-2:] == ("-e", ".")
+    assert "--no-build-isolation" in legacy_steps[0].commands[1].argv
+
+    requirements_only = tmp_path / "requirements_only"
+    requirements_only.mkdir()
+    (requirements_only / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    requirements_plan = detect_python_dependency_plan(requirements_only)
+    assert requirements_plan.project_file is None
+    assert requirements_plan.requirements_files == ("requirements.txt",)
+    assert requirements_plan.install_steps()[0].commands[0].argv[-2:] == (
+        "-r",
+        "requirements.txt",
+    )
+
+
+def test_python_dependency_plan_ignores_non_allowlisted_names_and_rejects_unsafe_values(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    for name in (
+        "requirements.txt; touch pwned.txt",
+        "pyproject.toml; touch pwned.txt",
+        "setup.py; touch pwned.txt",
+        "requirements-prod.txt",
+    ):
+        (root / name).write_text("# ignored\n", encoding="utf-8")
+
+    plan = detect_python_dependency_plan(root)
+
+    assert plan.has_dependencies is False
+    assert plan.install_steps() == ()
+    assert not (root / "pwned.txt").exists()
+
+    with pytest.raises(SandboxInputError, match="unknown Python project metadata"):
+        PythonDependencyPlan(
+            project_file="pyproject.toml; touch pwned.txt",
+            requirements_files=(),
+        ).install_steps()
+    with pytest.raises(SandboxInputError, match="unknown Python requirements"):
+        PythonDependencyPlan(
+            project_file=None,
+            requirements_files=("../requirements.txt",),
+        ).install_steps()
+    assert not (root / "pwned.txt").exists()
+
+
+def test_sandbox_dependency_install_settings_defaults_and_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SANDBOX_INSTALL_DEPS", raising=False)
+    monkeypatch.delenv("SANDBOX_INSTALL_TIMEOUT_SECONDS", raising=False)
+    defaults = Settings(_env_file=None)
+    assert defaults.sandbox_install_deps is True
+    assert defaults.sandbox_install_timeout_seconds == 120.0
+
+    monkeypatch.setenv("SANDBOX_INSTALL_DEPS", "false")
+    monkeypatch.setenv("SANDBOX_INSTALL_TIMEOUT_SECONDS", "45.5")
+    configured = Settings(_env_file=None)
+    assert configured.sandbox_install_deps is False
+    assert configured.sandbox_install_timeout_seconds == 45.5
+
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, sandbox_install_timeout_seconds=0)
+
+
+async def test_docker_installs_python_dependencies_once_before_red(checkout: Path) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    (checkout / "setup.py").write_text("from setuptools import setup\n", encoding="utf-8")
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    (checkout / "test-requirements.txt").write_text("pytest\n", encoding="utf-8")
+
+    events: list[str] = []
+    pip_commands: list[list[str]] = []
+    pytest_runs = 0
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal pytest_runs
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            events.append("setup")
+            return _command_result(0)
+        if "pip" in joined:
+            pip_commands.append(_docker_exec_python_argv(args))
+            events.append("pip")
+            return _command_result(0)
+        if "pytest --version" in joined:
+            events.append("probe")
+            return _command_result(0, "pytest 9.2.0")
+        if "apply_patch.py" in joined:
+            events.append("apply")
+            return _command_result(0, "applied patch")
+        if "pytest" in joined:
+            pytest_runs += 1
+            if pytest_runs == 1:
+                events.append("red")
+                return _command_result(1, "FAILED AssertionError", "AssertionError")
+            if pytest_runs == 2:
+                events.append("green")
+                return _command_result(0, "1 passed")
+            events.append("existing")
+            return _command_result(0, "existing passed")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    assert result.environment_error is None
+    assert events == [
+        "setup",
+        "pip",
+        "pip",
+        "pip",
+        "probe",
+        "red",
+        "apply",
+        "green",
+        "existing",
+    ]
+    assert pip_commands == [
+        [
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "-e",
+            ".",
+        ],
+        [
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "-r",
+            "requirements.txt",
+        ],
+        [
+            "python3",
+            "-m",
+            "pip",
+            "install",
+            "--quiet",
+            "--disable-pip-version-check",
+            "-r",
+            "test-requirements.txt",
+        ],
+    ]
+    assert executor.cleanup_calls()
+    assert active_sandbox_counts() == {}
+
+
+async def test_docker_legacy_setup_py_install_falls_back_without_build_isolation(
+    checkout: Path,
+) -> None:
+    (checkout / "setup.py").write_text("from setuptools import setup\n", encoding="utf-8")
+    pip_commands: list[list[str]] = []
+    pytest_runs = 0
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal pytest_runs
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip" in joined:
+            pip_commands.append(_docker_exec_python_argv(args))
+            if len(pip_commands) == 1:
+                return _command_result(
+                    1,
+                    "",
+                    "Could not find setuptools build backend in build isolation",
+                )
+            return _command_result(0)
+        if "pytest --version" in joined:
+            return _command_result(0, "pytest 9.2.0")
+        if "apply_patch.py" in joined:
+            return _command_result(0)
+        if "pytest" in joined:
+            pytest_runs += 1
+            if pytest_runs == 1:
+                return _command_result(1, "FAILED AssertionError", "AssertionError")
+            return _command_result(0, "1 passed")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    assert len(pip_commands) == 2
+    assert "--no-build-isolation" not in pip_commands[0]
+    assert pip_commands[1] == [
+        "python3",
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--disable-pip-version-check",
+        "--no-build-isolation",
+        "-e",
+        ".",
+    ]
+
+
+async def test_docker_dependency_install_disabled_skips_all_bootstrap_commands(
+    checkout: Path,
+) -> None:
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    executor = FakeDockerExecutor()
+
+    result = await _docker_runner(executor, install_deps=False).run_red_green(
+        _make_request(checkout)
+    )
+
+    assert result.validated is True
+    exec_joined = [" ".join(call) for call in executor.exec_calls()]
+    assert not any("pip" in joined for joined in exec_joined)
+    assert not any("pytest --version" in joined for joined in exec_joined)
+
+
+async def test_docker_dependency_install_failure_blocks_with_scrubbed_environment_error(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    pip_attempts = 0
+    pytest_seen = False
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal pip_attempts, pytest_seen
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip" in joined:
+            pip_attempts += 1
+            return _command_result(
+                1,
+                "",
+                f"ERROR: dependency resolution failed token={FAKE_SECRET}",
+            )
+        if "pytest" in joined:
+            pytest_seen = True
+            return _command_result(1, "FAILED", "AssertionError")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert pip_attempts == 1
+    assert pytest_seen is False
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert result.environment_error.startswith("dependency installation failed")
+    assert "exited 1" in result.environment_error
+    assert "dependency resolution failed" in result.environment_error
+    assert FAKE_SECRET not in result.environment_error
+    assert "[REDACTED:" in result.environment_error
+    assert "Sandbox environment error: dependency installation failed" in result.stderr
+    assert FAKE_SECRET not in result.stderr
+    assert executor.cleanup_calls()
+    assert active_sandbox_counts() == {}
+
+
+async def test_docker_dependency_install_timeout_blocks_without_running_red(
+    checkout: Path,
+) -> None:
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    pip_attempts = 0
+    pytest_seen = False
+
+    async def handler(args: list[str], index: int) -> Any:
+        nonlocal pip_attempts, pytest_seen
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip" in joined:
+            pip_attempts += 1
+            await asyncio.sleep(5)
+            return _command_result(0)
+        if "pytest" in joined:
+            pytest_seen = True
+            return _command_result(1, "FAILED", "AssertionError")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    runner = _docker_runner(executor, timeout_seconds=5.0, install_timeout_seconds=0.1)
+    started = time.perf_counter()
+    result = await runner.run_red_green(_make_request(checkout))
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0
+    assert pip_attempts == 1
+    assert pytest_seen is False
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert result.environment_error.startswith("dependency installation failed")
+    assert "timed out" in result.environment_error
+    assert "Sandbox environment error: dependency installation failed" in result.stderr
+    assert executor.cleanup_calls()
+    assert active_sandbox_counts() == {}
+
+
+async def test_docker_pytest_unavailable_after_install_is_dependency_environment_error(
+    checkout: Path,
+) -> None:
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    probe_seen = False
+    regression_seen = False
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal probe_seen, regression_seen
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip" in joined:
+            return _command_result(0)
+        if "pytest --version" in joined:
+            probe_seen = True
+            return _command_result(1, "", "No module named pytest")
+        if "pytest" in joined:
+            regression_seen = True
+            return _command_result(1, "FAILED", "AssertionError")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert probe_seen is True
+    assert regression_seen is False
+    assert result.red_before_pass is False
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert result.environment_error.startswith("dependency installation failed")
+    assert "pytest runner unavailable after install" in result.environment_error
+    assert "No module named pytest" in result.environment_error
+
+
+def _daytona_runner(
+    client: FakeDaytonaClient,
+    *,
+    install_deps: bool = True,
+    install_timeout_seconds: float = 120.0,
+    timeout_seconds: float = 5.0,
+) -> DaytonaSandbox:
+    settings = Settings(
+        _env_file=None,
+        sandbox_provider="daytona",
+        daytona_api_key="test-key",
+        sandbox_install_deps=install_deps,
+        sandbox_install_timeout_seconds=install_timeout_seconds,
+    )
+    return DaytonaSandbox(
+        settings=settings,
+        client=client,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+async def test_daytona_dependency_bootstrap_restricts_network_and_runs_once(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    (checkout / "setup.py").write_text("from setuptools import setup\n", encoding="utf-8")
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    events: list[str] = []
+    pip_commands: list[str] = []
+    pytest_runs = 0
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        nonlocal pytest_runs
+        del process
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pip install" in command:
+            pip_commands.append(command)
+            events.append("pip")
+            return FakeExecResponse(0)
+        if "pytest --version" in command:
+            events.append("probe")
+            return FakeExecResponse(0, "pytest 9.2.0")
+        if "apply_patch.py" in command:
+            events.append("apply")
+            return FakeExecResponse(0, "applied patch")
+        if "pytest" in command:
+            pytest_runs += 1
+            if pytest_runs == 1:
+                events.append("red")
+                return FakeExecResponse(1, "FAILED AssertionError")
+            if pytest_runs == 2:
+                events.append("green")
+                return FakeExecResponse(0, "1 passed")
+            events.append("existing")
+            return FakeExecResponse(0, "existing passed")
+        return FakeExecResponse(0)
+
+    client = FakeDaytonaClient(handler)
+    result = await _daytona_runner(client).run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    assert events == ["pip", "pip", "probe", "red", "apply", "green", "existing"]
+    assert pip_commands == [
+        "python3 -m pip install --quiet --disable-pip-version-check -e .",
+        "python3 -m pip install --quiet --disable-pip-version-check -r requirements.txt",
+    ]
+    params = client.created_params[0]
+    assert getattr(params, "domain_allow_list", None) == DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST
+    assert getattr(params, "network_block_all", None) is None
+    assert client.events == ["create", "stop", "delete"]
+    assert active_sandbox_counts() == {}
+
+
+async def test_daytona_dependency_bootstrap_disabled_keeps_network_blocked(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    client = FakeDaytonaClient()
+
+    result = await _daytona_runner(client, install_deps=False).run_red_green(
+        _make_request(checkout)
+    )
+
+    assert result.validated is True
+    params = client.created_params[0]
+    assert params.network_block_all is True
+    assert getattr(params, "domain_allow_list", None) is None
+    commands = [command for command, _cwd, _timeout in client.sandboxes[0].process.calls]
+    assert not any("pip install" in command for command in commands)
+    assert sum("pytest --version" in command for command in commands) == 1
+
+
+async def test_daytona_dependency_install_failure_blocks_and_tears_down(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    regression_seen = False
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        nonlocal regression_seen
+        del process
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pip install" in command:
+            return FakeExecResponse(
+                1,
+                "",
+                f"ERROR: failed to resolve dependency token={FAKE_SECRET}",
+            )
+        if "pytest" in command:
+            regression_seen = True
+            return FakeExecResponse(1, "FAILED", "AssertionError")
+        return FakeExecResponse(0)
+
+    client = FakeDaytonaClient(handler)
+    result = await _daytona_runner(client).run_red_green(_make_request(checkout))
+
+    assert regression_seen is False
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert result.environment_error.startswith("dependency installation failed")
+    assert "exited 1" in result.environment_error
+    assert FAKE_SECRET not in result.environment_error
+    assert "[REDACTED:" in result.environment_error
+    assert "Sandbox environment error: dependency installation failed" in result.stderr
+    assert FAKE_SECRET not in result.stderr
+    assert client.events == ["create", "stop", "delete"]
+    assert active_sandbox_counts() == {}
+
+
+async def test_daytona_dependency_install_timeout_blocks_honestly(checkout: Path) -> None:
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    regression_seen = False
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        nonlocal regression_seen
+        del process
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pip install" in command:
+            await asyncio.sleep(5)
+            return FakeExecResponse(0)
+        if "pytest" in command:
+            regression_seen = True
+            return FakeExecResponse(1, "FAILED", "AssertionError")
+        return FakeExecResponse(0)
+
+    client = FakeDaytonaClient(handler)
+    runner = _daytona_runner(client, timeout_seconds=5.0, install_timeout_seconds=0.1)
+    started = time.perf_counter()
+    result = await runner.run_red_green(_make_request(checkout))
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0
+    assert regression_seen is False
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.validated is False
+    assert result.environment_error is not None
+    assert result.environment_error.startswith("dependency installation failed")
+    assert "timed out" in result.environment_error
+    assert "Sandbox environment error: dependency installation failed" in result.stderr
+    assert client.events == ["create", "stop", "delete"]
+    assert active_sandbox_counts() == {}
 
 
 # ===========================================================================

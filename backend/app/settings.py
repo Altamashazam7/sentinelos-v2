@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     sentinelos_docker_image: str = "sentinel-os-sandbox:latest"
     # Hard wall-clock timeout for one red -> green sandbox verification run.
     sandbox_timeout_seconds: float = Field(default=180.0, gt=0, le=600)
+    # Install target Python repo dependencies inside the disposable sandbox
+    # before red -> green verification. Never installs on the host OS.
+    sandbox_install_deps: bool = True
+    # Total wall-clock budget for sandbox dependency bootstrap.
+    sandbox_install_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
 
     @field_validator("sandbox_provider", mode="before")
     @classmethod

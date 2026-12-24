@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/tmp
 
-RUN python -m pip install --no-cache-dir pytest==9.2.0 \
+RUN python -m pip install --no-cache-dir pytest==9.2.0 setuptools wheel \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin sandbox \
     && mkdir -p /workspace /workspace-src /sentinelos-input \
     && chown -R 10001:10001 /workspace /workspace-src /sentinelos-input

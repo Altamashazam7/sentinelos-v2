@@ -80,6 +80,16 @@ DOCKER_TMPFS_WORKSPACE = "/workspace:rw,nosuid,nodev,size=256m,mode=1777"
 CLEANUP_TIMEOUT_SECONDS = 10.0
 
 DAYTONA_DEFAULT_IMAGE = "python:3.12-slim"
+# Daytona network allow-list used only when Python dependency bootstrap is
+# planned inside the disposable sandbox: package indexes/CDN only, never open
+# egress. Without dependency installs the sandbox blocks all network access.
+DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST = "pypi.org,files.pythonhosted.org,pypi.python.org"
+PYTHON_PROJECT_FILES: tuple[str, ...] = ("pyproject.toml", "setup.py")
+PYTHON_REQUIREMENTS_FILES: tuple[str, ...] = (
+    "requirements.txt",
+    "requirements-dev.txt",
+    "test-requirements.txt",
+)
 MAX_UPLOAD_FILES = 1000
 MAX_UPLOAD_FILE_BYTES = 1_000_000
 MAX_UPLOAD_TOTAL_BYTES = 16_000_000
@@ -185,6 +195,223 @@ class _StageOutcome:
 class _OutputBuffers:
     stdout: list[str] = field(default_factory=list)
     stderr: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyInstallCommand:
+    """One allowlisted dependency-install command executed inside the sandbox."""
+
+    label: str
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyInstallStep:
+    """A dependency step with optional ordered fallback commands."""
+
+    label: str
+    commands: tuple[DependencyInstallCommand, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PythonDependencyPlan:
+    """Deterministic Python dependency bootstrap plan from fixed manifest names."""
+
+    project_file: str | None
+    requirements_files: tuple[str, ...]
+    has_setup_py: bool = False
+
+    @property
+    def has_dependencies(self) -> bool:
+        return self.project_file is not None or bool(self.requirements_files)
+
+    def install_steps(self) -> tuple[DependencyInstallStep, ...]:
+        if self.project_file is not None and self.project_file not in PYTHON_PROJECT_FILES:
+            raise SandboxInputError(f"unknown Python project metadata file: {self.project_file!r}")
+        for requirements_file in self.requirements_files:
+            if requirements_file not in PYTHON_REQUIREMENTS_FILES:
+                raise SandboxInputError(f"unknown Python requirements file: {requirements_file!r}")
+
+        steps: list[DependencyInstallStep] = []
+        if self.project_file is not None:
+            primary = DependencyInstallCommand(
+                f"editable install ({self.project_file})",
+                _pip_install_command("-e", "."),
+            )
+            project_commands: list[DependencyInstallCommand] = [primary]
+            if self.project_file == "setup.py" or self.has_setup_py:
+                # Older repos often only have setup.py and no cached build
+                # backend. Try a no-build-isolation retry before failing.
+                project_commands.append(
+                    DependencyInstallCommand(
+                        f"editable install fallback ({self.project_file}, --no-build-isolation)",
+                        _pip_install_command("--no-build-isolation", "-e", "."),
+                    )
+                )
+            steps.append(
+                DependencyInstallStep(
+                    label=f"editable install ({self.project_file})",
+                    commands=tuple(project_commands),
+                )
+            )
+        for requirements_file in self.requirements_files:
+            steps.append(
+                DependencyInstallStep(
+                    label=f"requirements install ({requirements_file})",
+                    commands=(
+                        DependencyInstallCommand(
+                            f"requirements install ({requirements_file})",
+                            _pip_install_command("-r", requirements_file),
+                        ),
+                    ),
+                )
+            )
+        return tuple(steps)
+
+
+@dataclass(frozen=True, slots=True)
+class _BootstrapOutcome:
+    proceed: bool
+    installed: bool
+
+
+def _pip_install_command(*requirements_args: str) -> tuple[str, ...]:
+    return (
+        "python3",
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--disable-pip-version-check",
+        *requirements_args,
+    )
+
+
+def _is_regular_checkout_file(root: Path, filename: str) -> bool:
+    path = root / filename
+    try:
+        if path.is_symlink():
+            return False
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def detect_python_dependency_plan(checkout: str | Path) -> PythonDependencyPlan:
+    """Detect allowlisted Python manifests at the checkout root, deterministically.
+
+    ``pyproject.toml`` takes precedence over ``setup.py`` for the editable project
+    install; ``setup.py`` is still tracked so older repos can use a
+    ``--no-build-isolation`` fallback. Requirements files are installed in fixed
+    order only when present. Symlinks and all other names are ignored.
+    """
+
+    root = Path(checkout)
+    has_pyproject = _is_regular_checkout_file(root, "pyproject.toml")
+    has_setup_py = _is_regular_checkout_file(root, "setup.py")
+    if has_pyproject:
+        project_file: str | None = "pyproject.toml"
+    elif has_setup_py:
+        project_file = "setup.py"
+    else:
+        project_file = None
+    requirements_files = tuple(
+        filename
+        for filename in PYTHON_REQUIREMENTS_FILES
+        if _is_regular_checkout_file(root, filename)
+    )
+    return PythonDependencyPlan(
+        project_file=project_file,
+        requirements_files=requirements_files,
+        has_setup_py=has_setup_py,
+    )
+
+
+def _dependency_environment_failure(
+    state: _StageOutcome,
+    buffers: _OutputBuffers,
+    reason: str,
+) -> _BootstrapOutcome:
+    state.red_before_pass = False
+    state.environment_error = reason
+    buffers.stderr.append(f"=== dependency-install ===\nSandbox environment error: {reason}")
+    return _BootstrapOutcome(proceed=False, installed=False)
+
+
+async def _bootstrap_python_dependencies(
+    *,
+    checkout: Path,
+    language: str,
+    install_deps: bool,
+    install_timeout_seconds: float,
+    deadline: float,
+    execute: CommandExecutor,
+    state: _StageOutcome,
+    buffers: _OutputBuffers,
+) -> _BootstrapOutcome:
+    """Install allowlisted Python manifests once inside the disposable sandbox."""
+
+    if not install_deps or language != "python":
+        return _BootstrapOutcome(proceed=True, installed=False)
+
+    plan = detect_python_dependency_plan(checkout)
+    steps = plan.install_steps()
+    if not steps:
+        return _BootstrapOutcome(proceed=True, installed=False)
+
+    bootstrap_deadline = min(
+        deadline, time.perf_counter() + max(0.001, float(install_timeout_seconds))
+    )
+    timeout_label = f"{float(install_timeout_seconds):g}s"
+    for step in steps:
+        last_result: CommandResult | None = None
+        for command in step.commands:
+            remaining = bootstrap_deadline - time.perf_counter()
+            if remaining <= 0:
+                return _dependency_environment_failure(
+                    state,
+                    buffers,
+                    f"dependency installation failed ({step.label} timed out after "
+                    f"{timeout_label})",
+                )
+            try:
+                async with asyncio.timeout(remaining):
+                    result = await execute(command.argv, timeout=remaining)
+            except TimeoutError:
+                return _dependency_environment_failure(
+                    state,
+                    buffers,
+                    f"dependency installation failed ({step.label} timed out after "
+                    f"{timeout_label})",
+                )
+            _record_stage(buffers, "dependency-install", result)
+            if result.returncode == 0:
+                last_result = None
+                break
+            last_result = result
+        else:
+            detail = (
+                _failure_detail(last_result, max_bytes=400)
+                if last_result is not None
+                else "no output"
+            )
+            returncode = last_result.returncode if last_result is not None else 1
+            return _dependency_environment_failure(
+                state,
+                buffers,
+                f"dependency installation failed ({step.label} exited {returncode}): {detail}",
+            )
+    return _BootstrapOutcome(proceed=True, installed=True)
+
+
+def _pytest_unavailable_after_install_error(
+    probe_result: CommandResult,
+) -> str:
+    detail = _failure_detail(probe_result, max_bytes=400)
+    return (
+        "dependency installation failed (pytest runner unavailable after install, "
+        f"`python3 -m pytest --version` exited {probe_result.returncode}): {detail}"
+    )
 
 
 # ===========================================================================
@@ -532,6 +759,8 @@ class HardenedDockerSandbox:
         self.settings = settings or get_settings()
         self.image = image or self.settings.sentinelos_docker_image or DOCKER_IMAGE_DEFAULT
         self.timeout_seconds = resolve_sandbox_timeout_seconds(self.settings, timeout_seconds)
+        self.install_deps = bool(self.settings.sandbox_install_deps)
+        self.install_timeout_seconds = float(self.settings.sandbox_install_timeout_seconds)
         self._executor: CommandExecutor = executor or SubprocessCommandExecutor()
         self.max_concurrent_sandboxes = max_concurrent_sandboxes
 
@@ -748,6 +977,50 @@ class HardenedDockerSandbox:
             )
             return
 
+        # ---- Dependency bootstrap (inside /workspace, before red) ----------
+        async def run_bootstrap_command(
+            command: Sequence[str],
+            *,
+            timeout: float,  # noqa: ASYNC109
+        ) -> CommandResult:
+            args = self._exec_args(container_name, command)
+            return await self._executor(args, timeout=timeout)
+
+        bootstrap = await _bootstrap_python_dependencies(
+            checkout=Path(request.checkout),
+            language=language,
+            install_deps=self.install_deps,
+            install_timeout_seconds=self.install_timeout_seconds,
+            deadline=deadline,
+            execute=run_bootstrap_command,
+            state=state,
+            buffers=buffers,
+        )
+        if not bootstrap.proceed:
+            return
+        if bootstrap.installed:
+            probe_remaining = deadline - time.perf_counter()
+            if probe_remaining <= 0:
+                probe_result = CommandResult(returncode=1, stderr="pytest --version timed out")
+            else:
+                try:
+                    async with asyncio.timeout(probe_remaining):
+                        probe_result = await run_bootstrap_command(
+                            ["python3", "-m", "pytest", "--version"],
+                            timeout=probe_remaining,
+                        )
+                except TimeoutError:
+                    probe_result = CommandResult(returncode=1, stderr="pytest --version timed out")
+            _record_stage(buffers, "dependency-probe", probe_result)
+            if probe_result.returncode != 0:
+                environment_error = _pytest_unavailable_after_install_error(probe_result)
+                state.red_before_pass = False
+                state.environment_error = environment_error
+                buffers.stderr.append(
+                    f"=== dependency-install ===\nSandbox environment error: {environment_error}"
+                )
+                return
+
         red_result = await run_command(build_regression_command(request, test_path))
         _record_stage(buffers, "red", red_result)
         environment_error = _red_environment_error(red_result, language)
@@ -898,6 +1171,8 @@ class DaytonaSandbox:
             snapshot if snapshot is not None else self.settings.daytona_snapshot
         ).strip()
         self.timeout_seconds = resolve_sandbox_timeout_seconds(self.settings, timeout_seconds)
+        self.install_deps = bool(self.settings.sandbox_install_deps)
+        self.install_timeout_seconds = float(self.settings.sandbox_install_timeout_seconds)
         self.max_concurrent_sandboxes = max_concurrent_sandboxes
         self._injected_client = client
         self._client_factory = client_factory
@@ -917,13 +1192,23 @@ class DaytonaSandbox:
         kwargs: dict[str, Any] = {
             "auto_stop_interval": auto_stop_minutes,
             "ephemeral": True,
-            "network_block_all": True,
             "labels": {
                 "sentinelos": "sandbox",
                 "incident_id": str(request.incident_id),
                 "attempt": str(request.attempt_number),
             },
         }
+        installs_python_dependencies = (
+            self.install_deps
+            and _normalize_language(request.language) == "python"
+            and detect_python_dependency_plan(Path(request.checkout)).has_dependencies
+        )
+        if installs_python_dependencies:
+            # Restrict egress to package indexes during this disposable run;
+            # never grant unrestricted network access.
+            kwargs["domain_allow_list"] = DAYTONA_DEPENDENCY_DOMAIN_ALLOW_LIST
+        else:
+            kwargs["network_block_all"] = True
         if self.snapshot:
             try:
                 import warnings
@@ -1014,6 +1299,7 @@ class DaytonaSandbox:
 
         started = time.perf_counter()
         timeout_seconds = self._effective_timeout(request)
+        deadline = started + timeout_seconds
         state = _StageOutcome()
         buffers = _OutputBuffers()
         client: Any | None = None
@@ -1048,6 +1334,7 @@ class DaytonaSandbox:
                         state=state,
                         buffers=buffers,
                         timeout_seconds=timeout_seconds,
+                        deadline=deadline,
                     )
             except TimeoutError:
                 buffers.stderr.append(
@@ -1133,6 +1420,7 @@ class DaytonaSandbox:
         state: _StageOutcome,
         buffers: _OutputBuffers,
         timeout_seconds: float,
+        deadline: float,
     ) -> None:
         sandbox_root = f"/tmp/sentinelos-sandbox-{uuid4().hex[:12]}"  # noqa: S108
         workspace_dir = f"{sandbox_root}/workspace"
@@ -1147,6 +1435,33 @@ class DaytonaSandbox:
         )
         exec_timeout = max(1, int(timeout_seconds))
 
+        # Dependency bootstrap runs once in this disposable sandbox workspace,
+        # before red/green verification; both stages reuse the installed deps.
+        async def run_bootstrap_command(
+            command: Sequence[str],
+            *,
+            timeout: float,  # noqa: ASYNC109
+        ) -> CommandResult:
+            return await self._execute_sandbox_command(
+                sandbox,
+                shlex.join(list(command)),
+                cwd=workspace_dir,
+                timeout=max(1, int(math.ceil(timeout))),
+            )
+
+        bootstrap = await _bootstrap_python_dependencies(
+            checkout=Path(request.checkout),
+            language=language,
+            install_deps=self.install_deps,
+            install_timeout_seconds=self.install_timeout_seconds,
+            deadline=deadline,
+            execute=run_bootstrap_command,
+            state=state,
+            buffers=buffers,
+        )
+        if not bootstrap.proceed:
+            return
+
         # Verify the Python test runner is available before trusting any red outcome.
         # A missing pytest must fail as an environment error, never as a reproduced bug.
         if language == "python":
@@ -1157,11 +1472,14 @@ class DaytonaSandbox:
             _record_stage(buffers, "red-setup", probe_result)
             if probe_result.returncode != 0:
                 detail = _failure_detail(probe_result, max_bytes=400)
-                environment_error = (
-                    "Python test runner is unavailable in the Daytona sandbox "
-                    f"(`python3 -m pytest --version` exited {probe_result.returncode}): "
-                    f"{detail}. Configure DAYTONA_SNAPSHOT with pytest installed."
-                )
+                if bootstrap.installed:
+                    environment_error = _pytest_unavailable_after_install_error(probe_result)
+                else:
+                    environment_error = (
+                        "Python test runner is unavailable in the Daytona sandbox "
+                        f"(`python3 -m pytest --version` exited {probe_result.returncode}): "
+                        f"{detail}. Configure DAYTONA_SNAPSHOT with pytest installed."
+                    )
                 state.red_before_pass = False
                 state.environment_error = environment_error
                 buffers.stderr.append(
