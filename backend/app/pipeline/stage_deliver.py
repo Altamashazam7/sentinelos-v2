@@ -750,6 +750,7 @@ async def deliver_patch(
                     regression_test_path=regression_test_path,
                     regression_test_code=regression_test_code,
                     target_files=target_files,
+                    regression_test_sha256=stored_test_sha,
                 )
                 del changed  # verified against target_files + regression test inside apply_patch
                 sandbox_result = await _verify_in_sandbox(

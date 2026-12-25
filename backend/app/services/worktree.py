@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import re
 import subprocess
 import tempfile
@@ -181,11 +182,38 @@ def _write_regression_test(root: Path, relative_path: str, code: str) -> str:
     resolved = resolved_parent / target.name
     if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
         raise WorktreePathError("regression test path resolves outside the worktree")
+    if resolved.is_symlink():
+        raise WorktreePathError("regression test path must not be a symlink")
     if resolved.exists() and resolved.is_dir():
         raise WorktreePathError("regression test path is a directory")
     resolved_parent.mkdir(parents=True, exist_ok=True)
     resolved.write_bytes(code.encode("utf-8"))
     return normalized
+
+
+def _read_regression_test_bytes(root: Path, relative_path: str) -> bytes | None:
+    """Read the on-disk regression test bytes through the same safe path policy."""
+
+    normalized = _normalize_relative_path(relative_path)
+    root_resolved = root.resolve()
+    target = root_resolved.joinpath(*normalized.split("/"))
+    try:
+        resolved_parent = target.parent.resolve()
+    except OSError:
+        return None
+    resolved = resolved_parent / target.name
+    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+        raise WorktreePathError("regression test path resolves outside the worktree")
+    if resolved.is_symlink() or not resolved.exists() or not resolved.is_file():
+        return None
+    try:
+        return resolved.read_bytes()
+    except OSError:
+        return None
+
+
+def _parse_name_only(output: str) -> list[str]:
+    return sorted({line.strip().replace("\\", "/") for line in output.splitlines() if line.strip()})
 
 
 class IsolatedWorktree:
@@ -243,12 +271,18 @@ class IsolatedWorktree:
         regression_test_path: str,
         regression_test_code: str,
         target_files: Sequence[str],
+        regression_test_sha256: str | None = None,
     ) -> tuple[str, ...]:
         """Check, apply, and verify the exact approved patch and regression test.
 
         ``git apply --check`` runs first. Only when it succeeds is the same patch
         applied, followed by the exact regression test bytes. The changed paths
         are then compared with ``target_files + regression_test_path``.
+
+        An already-present regression test whose exact bytes are unchanged from
+        the base commit legitimately produces no Git diff, so it may be absent
+        from ``git diff --name-only HEAD`` only after its on-disk bytes (and
+        optional approved SHA-256) match the approved test content.
         """
 
         if not isinstance(unified_diff, str) or not unified_diff.strip():
@@ -259,6 +293,19 @@ class IsolatedWorktree:
             raise WorktreeApplyError("target_files must be a sequence of paths")
         if not target_files:
             raise WorktreeApplyError("target_files must not be empty")
+
+        approved_test_bytes = regression_test_code.encode("utf-8")
+        expected_test_sha = hashlib.sha256(approved_test_bytes).hexdigest()
+        if regression_test_sha256 is not None:
+            if (
+                not isinstance(regression_test_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", regression_test_sha256) is None
+            ):
+                raise WorktreeApplyError(
+                    "regression_test_sha256 must be 64 lowercase hex characters"
+                )
+            if expected_test_sha != regression_test_sha256:
+                raise WorktreeApplyError("regression_test_code does not match approved test_sha256")
 
         normalized_targets: list[str] = []
         for raw in target_files:
@@ -278,18 +325,54 @@ class IsolatedWorktree:
             ["apply", "--whitespace=nowarn", str(patch_file)],
             error_cls=WorktreeApplyError,
         )
-        await asyncio.to_thread(_write_regression_test, self.path, test_path, regression_test_code)
-
+        # Capture the files touched by the approved unified diff before the
+        # regression test is written so they can never disappear from the final
+        # changed-file set.
         await self._git(["add", "-A", "--", "."], error_cls=WorktreeApplyError)
-        diff_output = await self._git(
+        diff_files = set(
+            _parse_name_only(
+                await self._git(
+                    ["diff", "--name-only", "HEAD"], error_cls=WorktreeVerificationError
+                )
+            )
+        )
+        await asyncio.to_thread(_write_regression_test, self.path, test_path, regression_test_code)
+        await self._git(["add", "-A", "--", "."], error_cls=WorktreeApplyError)
+        changed_output = await self._git(
             ["diff", "--name-only", "HEAD"], error_cls=WorktreeVerificationError
         )
-        changed = sorted(
-            {line.strip().replace("\\", "/") for line in diff_output.splitlines() if line.strip()}
-        )
-        if changed != expected:
-            missing = sorted(set(expected) - set(changed))
-            unexpected = sorted(set(changed) - set(expected))
+        changed = _parse_name_only(changed_output)
+
+        on_disk_test = await asyncio.to_thread(_read_regression_test_bytes, self.path, test_path)
+        if on_disk_test is None:
+            raise WorktreeVerificationError(
+                "worktree changed files do not match the approved change set "
+                f"(missing: {test_path})"
+            )
+        actual_test_sha = hashlib.sha256(on_disk_test).hexdigest()
+        if on_disk_test != approved_test_bytes or actual_test_sha != expected_test_sha:
+            raise WorktreeVerificationError(
+                "regression test content in worktree does not match the approved test_sha256"
+            )
+
+        expected_set = set(expected)
+        changed_set = set(changed)
+        unexpected = sorted(changed_set - expected_set)
+        missing = sorted(expected_set - changed_set)
+        missing_diff = sorted(diff_files - changed_set)
+
+        # The regression test may be absent from `git diff` only when it already
+        # existed at the base commit and its on-disk bytes (verified above) match
+        # the approved content exactly.
+        if (
+            missing == [test_path]
+            and test_path not in diff_files
+            and await self._path_exists_at_base(test_path)
+        ):
+            missing = []
+        if missing_diff:
+            missing = sorted(set(missing) | set(missing_diff))
+        if missing or unexpected:
             details: list[str] = []
             if missing:
                 details.append(f"missing: {', '.join(missing)}")
@@ -301,6 +384,16 @@ class IsolatedWorktree:
             )
         self.changed_files = tuple(changed)
         return self.changed_files
+
+    async def _path_exists_at_base(self, relative_path: str) -> bool:
+        try:
+            await self._git(
+                ["cat-file", "-e", f"HEAD:{relative_path}"],
+                error_cls=WorktreeVerificationError,
+            )
+        except WorktreeVerificationError:
+            return False
+        return True
 
     async def commit(self, message: str) -> str:
         """Commit the verified change on the temporary branch (hooks disabled)."""

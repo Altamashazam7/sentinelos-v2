@@ -164,7 +164,11 @@ class LocalRepo:
     env: dict[str, str]
 
 
-def _make_local_repo(tmp_path: Path) -> LocalRepo:
+def _make_local_repo(
+    tmp_path: Path,
+    *,
+    extra_files: dict[str, str] | None = None,
+) -> LocalRepo:
     env = _git_env(tmp_path)
     remote = tmp_path / "remote.git"
     seed = tmp_path / "seed"
@@ -186,6 +190,10 @@ def _make_local_repo(tmp_path: Path) -> LocalRepo:
         encoding="utf-8",
         newline="\n",
     )
+    for relative_path, content in (extra_files or {}).items():
+        target = seed.joinpath(*relative_path.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
     subprocess.run(  # noqa: S603
         ["git", "init", str(seed)],  # noqa: S607
         cwd=str(seed),
@@ -816,6 +824,159 @@ async def test_apply_fix_rejects_unexpected_changed_file_and_cleans_worktree(
         repo.initial_head
     )
     assert not _git_branch_exists(repo.remote, f"sentinelos/fix-{incident_id.hex[:12]}", repo.env)
+
+
+async def test_apply_fix_allows_identical_existing_regression_test_and_opens_pr(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    repo = _make_local_repo(
+        tmp_path,
+        extra_files={REGRESSION_TEST_PATH: REGRESSION_TEST_CODE},
+    )
+    _org_id, _repo_id, incident_id, patch_id, diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+    runner = FakeSandboxRunner()
+    github = FakeGitHubClient()
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(repo.checkout)
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incident/apply-fix",
+            json=_apply_payload(patch_id, diff_sha, test_sha),
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["decision"] == "approved"
+    assert body["status"] == "pr_opened"
+    assert body["pr_url"] == "https://github.com/acme/payments/pull/17"
+    assert len(github.pr_calls) == 1
+    assert len(runner.requests) == 1
+
+    branch = body["branch"]
+    assert _git_branch_exists(repo.remote, branch, repo.env)
+    assert _git(repo.remote, "show", f"refs/heads/{branch}:app.py", env=repo.env) == FIXED_APP
+    assert (
+        _git(
+            repo.remote,
+            "show",
+            f"refs/heads/{branch}:{REGRESSION_TEST_PATH}",
+            env=repo.env,
+        )
+        == REGRESSION_TEST_CODE
+    )
+    assert _git(
+        repo.remote,
+        "diff",
+        "--name-only",
+        "refs/heads/main",
+        f"refs/heads/{branch}",
+        env=repo.env,
+    ).split() == ["app.py"]
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.PR_OPENED.value
+    approvals = await _fetch_approvals(session_factory, incident_id)
+    assert len(approvals) == 1 and approvals[0].decision == ApprovalDecision.APPROVED.value
+
+
+async def test_apply_fix_missing_regression_test_fails_closed(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    repo = _make_local_repo(tmp_path)
+    _org_id, _repo_id, incident_id, patch_id, diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+
+    def skip_write(root: Path, relative_path: str, code: str) -> str:
+        del root, code
+        return relative_path
+
+    monkeypatch.setattr("app.services.worktree._write_regression_test", skip_write)
+    runner = FakeSandboxRunner()
+    github = FakeGitHubClient()
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(repo.checkout)
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incident/apply-fix",
+            json=_apply_payload(patch_id, diff_sha, test_sha),
+        )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail.startswith("BLOCKED")
+    assert "missing" in detail.lower()
+    assert github.pr_calls == []
+    assert runner.requests == []
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.BLOCKED.value
+    assert "missing" in (incident.error_message or "").lower()
+    assert not _git_branch_exists(repo.remote, f"sentinelos/fix-{incident_id.hex[:12]}", repo.env)
+    assert (repo.checkout / "app.py").read_text(encoding="utf-8") == BASELINE_APP
+    assert not (repo.checkout / REGRESSION_TEST_PATH).exists()
+    assert _git(repo.checkout, "status", "--porcelain", env=repo.env).strip() == ""
+
+
+async def test_apply_fix_modified_regression_test_hash_mismatch_fails_closed(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    repo = _make_local_repo(tmp_path)
+    _org_id, _repo_id, incident_id, patch_id, diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+
+    def tampered_write(root: Path, relative_path: str, code: str) -> str:
+        target = Path(root).joinpath(*relative_path.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(code.encode("utf-8") + b"# not the approved bytes\n")
+        return relative_path
+
+    monkeypatch.setattr("app.services.worktree._write_regression_test", tampered_write)
+    runner = FakeSandboxRunner()
+    github = FakeGitHubClient()
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(repo.checkout)
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incident/apply-fix",
+            json=_apply_payload(patch_id, diff_sha, test_sha),
+        )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail.startswith("BLOCKED")
+    assert "test_sha256" in detail
+    assert github.pr_calls == []
+    assert runner.requests == []
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.BLOCKED.value
+    assert "test_sha256" in (incident.error_message or "")
+    assert not _git_branch_exists(repo.remote, f"sentinelos/fix-{incident_id.hex[:12]}", repo.env)
+    assert (repo.checkout / "app.py").read_text(encoding="utf-8") == BASELINE_APP
+    assert not (repo.checkout / REGRESSION_TEST_PATH).exists()
+    assert _git(repo.checkout, "status", "--porcelain", env=repo.env).strip() == ""
 
 
 async def test_sandbox_reverification_failure_blocks_before_push_or_pr(
