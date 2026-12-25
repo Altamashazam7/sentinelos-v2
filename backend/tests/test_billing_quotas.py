@@ -842,8 +842,11 @@ async def test_full_rbac_matrix_across_routes(
         )
         assert created.status_code == 201
         created_body = created.json()
-        assert created_body["api_key"].startswith("sos_")
-        assert created_body["prefix"] == "sos_"
+        raw_new_key = created_body["api_key"]
+        expected_new_prefix = "sos_" + raw_new_key.removeprefix("sos_")[:4]
+        assert raw_new_key.startswith("sos_")
+        assert created_body["prefix"] == expected_new_prefix
+        assert len(expected_new_prefix) == 8
         assert "key_hash" not in created_body
         created_id = created_body["id"]
 

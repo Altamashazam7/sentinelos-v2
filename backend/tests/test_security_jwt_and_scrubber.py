@@ -22,6 +22,7 @@ from app.db import get_db
 from app.models import ApiKey, Membership, Organization, Plan, Role
 from app.security import (
     Principal,
+    api_key_display_prefix,
     clear_jwks_cache,
     generate_api_key,
     hash_api_key,
@@ -659,6 +660,25 @@ async def test_x_org_id_selects_membership_role(
 # ===========================================================================
 # API keys & local bypass
 # ===========================================================================
+def test_api_key_display_prefix_is_tag_plus_first_four_body_chars() -> None:
+    raw_key = "sos_a1b2c3d4e5f6g7h8"
+    prefix = api_key_display_prefix(raw_key)
+    assert prefix == "sos_a1b2"
+    assert len(prefix) == 8
+    assert raw_key not in prefix
+    assert prefix != raw_key
+
+    generated, _ = generate_api_key()
+    assert api_key_display_prefix(generated) == generated[:8]
+    assert generated not in api_key_display_prefix(generated)
+
+    for invalid in ("", "sos_abc", "sk_sentinel_a1b2", "other_a1b2"):
+        with pytest.raises(ValueError):
+            api_key_display_prefix(invalid)
+    with pytest.raises(ValueError):
+        api_key_display_prefix(None)  # type: ignore[arg-type]
+
+
 async def test_api_key_auth_uses_hashed_key_and_enforces_roles(
     client: httpx.AsyncClient,
     session_factory: async_sessionmaker[AsyncSession],

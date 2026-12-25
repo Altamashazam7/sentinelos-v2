@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sqlite3
 import time
+import tomllib
 from pathlib import Path
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from alembic import command
 from app import __version__
+from app import railway_api as railway_api_module
 from app.db import Base, build_engine, describe_database, dispose_db, ping_db
 from app.main import create_app
 from app.models import (
@@ -482,6 +484,102 @@ def test_alembic_postgres_offline_sql_uses_vector_and_jsonb(
     assert "JSONB" in sql_text.upper()
     assert "uq_incidents_source_external_id" in sql_text
     assert "ck_organizations_plan_valid" in sql_text
+
+
+def test_railway_api_config_runs_migrations_before_uvicorn_and_worker_is_separate() -> None:
+    repo_root = BACKEND_DIR.parent
+    railway = tomllib.loads((repo_root / "railway.toml").read_text(encoding="utf-8"))
+    deploy = railway["deploy"]
+    assert deploy["startCommand"] == "python -m app.railway_api"
+    assert deploy["healthcheckPath"] == "/health"
+    assert deploy["numReplicas"] == 1
+
+    config = railway_api_module._alembic_config()
+    assert (
+        Path(str(config.get_main_option("script_location"))).resolve()
+        == (BACKEND_DIR / "alembic").resolve()
+    )
+    assert (BACKEND_DIR / "alembic.ini").is_file()
+
+
+def test_railway_api_run_migrations_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "railway-api.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    get_settings.cache_clear()
+    try:
+        railway_api_module.run_migrations()
+        railway_api_module.run_migrations()
+        connection = sqlite3.connect(db_path)
+        try:
+            tables = {
+                row[0]
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            assert "alembic_version" in tables
+            assert "api_keys" in tables
+        finally:
+            connection.close()
+    finally:
+        get_settings.cache_clear()
+
+
+def test_railway_api_main_migrates_then_starts_uvicorn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migrations: list[str] = []
+    uvicorn_calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(railway_api_module, "configure_json_logging", lambda *a, **k: None)
+    monkeypatch.setattr(railway_api_module, "log_event", lambda *a, **k: None)
+    monkeypatch.setattr(railway_api_module, "run_migrations", lambda: migrations.append("migrate"))
+
+    def _fake_uvicorn(target: str, **kwargs: object) -> None:
+        uvicorn_calls.append((target, kwargs))
+
+    monkeypatch.setattr(railway_api_module.uvicorn, "run", _fake_uvicorn)
+    monkeypatch.setenv("PORT", "9123")
+
+    railway_api_module.main()
+
+    assert migrations == ["migrate"]
+    assert len(uvicorn_calls) == 1
+    target, kwargs = uvicorn_calls[0]
+    assert target == "app.main:app"
+    assert kwargs["port"] == 9123
+
+
+def test_railway_api_migration_failure_fails_fast_with_scrubbed_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+    started: list[object] = []
+    monkeypatch.setattr(railway_api_module, "configure_json_logging", lambda *a, **k: None)
+    monkeypatch.setattr(
+        railway_api_module,
+        "log_event",
+        lambda event, **fields: events.append((event, fields)),
+    )
+    monkeypatch.setattr(
+        railway_api_module.uvicorn, "run", lambda *a, **k: started.append("uvicorn")
+    )
+    leaked_token = "ghp_" + "a1B2" * 9
+
+    def _fail_migrations() -> None:
+        raise RuntimeError(f"connection failed using {leaked_token}")
+
+    monkeypatch.setattr(railway_api_module, "run_migrations", _fail_migrations)
+
+    with pytest.raises(SystemExit) as exc_info:
+        railway_api_module.main()
+
+    assert exc_info.value.code == 1
+    assert started == []
+    assert [event for event, _ in events] == ["api_migrations_started", "api_migrations_failed"]
+    failed_fields = events[-1][1]
+    assert failed_fields["error_type"] == "RuntimeError"
+    assert leaked_token not in str(failed_fields["error"])
+    assert "[REDACTED:GITHUB_TOKEN]" in str(failed_fields["error"])
 
 
 # ---------------------------------------------------------------------------

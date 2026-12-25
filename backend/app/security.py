@@ -538,6 +538,23 @@ class Principal:
 
 API_KEY_PREFIX = "sos"
 API_KEY_DISPLAY_PREFIX = f"{API_KEY_PREFIX}_"
+API_KEY_DISPLAY_PREFIX_CHARS = 4
+
+
+def api_key_display_prefix(raw_key: str, prefix: str = API_KEY_PREFIX) -> str:
+    """Return the non-secret display prefix (tag + first 4 body chars).
+
+    For example ``sos_a1b2`` for a key whose body starts with ``a1b2``. This is
+    only for admin identification in Settings and must never include the full key.
+    """
+
+    marker = f"{prefix}_"
+    if not isinstance(raw_key, str) or not raw_key.startswith(marker):
+        raise ValueError("raw API key does not match the configured prefix")
+    body = raw_key[len(marker) :]
+    if len(body) < API_KEY_DISPLAY_PREFIX_CHARS:
+        raise ValueError("raw API key body is too short for a display prefix")
+    return f"{marker}{body[:API_KEY_DISPLAY_PREFIX_CHARS]}"
 
 
 def hash_api_key(raw_key: str) -> str:

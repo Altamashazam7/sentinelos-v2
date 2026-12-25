@@ -72,11 +72,11 @@ Production guard: `SENTINELOS_AUTH_ENABLED=false` is rejected when `SENTINELOS_E
 
 ## Deployment Checklist
 
-1. **Supabase**: create project, enable Postgres + `pgvector`, enable GitHub OAuth Auth, run Alembic migrations (`uv run --directory backend alembic upgrade head` with prod `DATABASE_URL`), configure RLS policies and seed organizations/memberships/repositories.
+1. **Supabase**: create project, enable Postgres + `pgvector`, enable GitHub OAuth Auth, configure RLS policies and seed organizations/memberships/repositories. Production migrations run automatically when the Railway API service deploys (`alembic upgrade head` via `python -m app.railway_api`); can also be run manually with `uv run --directory backend alembic upgrade head` and prod `DATABASE_URL`.
 2. **Vercel**: import `frontend/`, set `VITE_API_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`. `frontend/vercel.json` provides SPA rewrites. Never set any `service_role` key in Vercel.
 3. **Railway**: deploy `backend/Dockerfile`.
-   - API service: start command from `railway.toml` (`uvicorn app.main:app --host 0.0.0.0 --port $PORT`), healthcheck `/health`.
-   - Worker service: same image, override start command `arq app.worker.WorkerSettings`, no public domain, no healthcheck.
+   - API service: start command from `railway.toml` (`python -m app.railway_api`, which runs `alembic upgrade head` then Uvicorn on `$PORT`), healthcheck `/health`.
+   - Worker service: same image, override start command `arq app.worker.WorkerSettings`, no public domain, no healthcheck. Do not use the API wrapper here so worker replicas never run migrations.
    - Redis service: inject `REDIS_URL` into API and worker.
    - Set a hard workspace spend cap on Day 1.
    - Add required env vars (Supabase, LLM keys, sandbox provider/key, Langfuse, Sentry, GitHub App, webhook secrets, Stripe).

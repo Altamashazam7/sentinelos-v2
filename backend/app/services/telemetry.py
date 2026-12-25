@@ -44,22 +44,51 @@ class JsonFormatter(logging.Formatter):
     """Render a ``LogRecord`` as a single-line JSON object (scrubbed)."""
 
     def format(self, record: logging.LogRecord) -> str:
+        raw_message = record.getMessage()
+        record_message = raw_message if isinstance(raw_message, str) else str(raw_message)
+        raw_event = getattr(record, "event", None)
+        if isinstance(raw_event, str) and raw_event.strip():
+            event_value = raw_event
+        elif record_message.strip():
+            event_value = record_message
+        else:
+            event_value = f"{record.levelname} {record.name}"
+
         payload: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "event": getattr(record, "event", None) or record.getMessage(),
+            "event": event_value,
         }
         fields: Any = getattr(record, "fields", None)
         if isinstance(fields, Mapping):
             for key, value in fields.items():
                 if key not in payload:
                     payload[str(key)] = value
+        message_value = payload.get("message")
+        if message_value is None or (isinstance(message_value, str) and not message_value.strip()):
+            payload["message"] = record_message.strip() or event_value
+        elif not isinstance(message_value, str):
+            payload["message"] = str(message_value)
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
         # Scrub once more at the serialization boundary so no path can leak secrets/PII.
         clean = scrub_payload(payload)
-        return json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+        if not isinstance(clean, dict):
+            clean = {
+                "timestamp": payload["timestamp"],
+                "level": payload["level"],
+                "logger": payload["logger"],
+                "event": event_value,
+                "message": payload.get("message", event_value),
+            }
+        # Never emit blank Railway log rows: both fields are guaranteed non-empty
+        # and re-scrubbed after all transformations.
+        for key, fallback in (("event", event_value), ("message", str(payload["message"]))):
+            value = clean.get(key)
+            if not isinstance(value, str) or not value.strip():
+                clean[key] = scrub_text(fallback).strip() or f"{record.levelname} {record.name}"
+        return json.dumps(clean, ensure_ascii=True, separators=(",", ":"), default=str)
 
 
 def get_logger(name: str | None = None) -> logging.Logger:

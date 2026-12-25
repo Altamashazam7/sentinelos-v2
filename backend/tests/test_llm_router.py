@@ -1593,6 +1593,36 @@ def test_structured_json_logging_is_single_line_json_and_scrubbed(
     second = records[1]
     assert second["level"] == "WARNING"
     assert "[REDACTED:GITHUB_TOKEN]" in second["event"]
+    assert "[REDACTED:GITHUB_TOKEN]" in second["message"]
+
+
+def test_structured_json_logging_never_emits_blank_fields_and_flushes(
+    restore_global_logger: logging.Logger,
+) -> None:
+    class FlushingStream(StringIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self.flushes = 0
+
+        def flush(self) -> None:
+            self.flushes += 1
+            super().flush()
+
+    stream = FlushingStream()
+    configure_json_logging(level="DEBUG", stream=stream, force=True)
+    log_event("", level=logging.WARNING)
+    get_logger("blank").info("")
+
+    lines = [line for line in stream.getvalue().splitlines() if line]
+    assert len(lines) == 2
+    assert stream.flushes >= 2
+    for line in lines:
+        line.encode("utf-8")
+        payload = json.loads(line)
+        assert isinstance(payload["event"], str) and payload["event"].strip()
+        assert isinstance(payload["message"], str) and payload["message"].strip()
+    assert json.loads(lines[0])["level"] == "WARNING"
+    assert json.loads(lines[1])["event"].strip()
 
 
 async def test_langfuse_http_hook_posts_scrubbed_batch_with_basic_auth(

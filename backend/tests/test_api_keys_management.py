@@ -106,11 +106,14 @@ async def test_api_key_lifecycle_hash_only_storage_and_revocation(
             "api_key",
         }
         assert body["name"] == "CI runner"
-        assert body["prefix"] == "sos_"
+        raw_key = body["api_key"]
+        expected_prefix = "sos_" + raw_key.removeprefix("sos_")[:4]
+        assert len(expected_prefix) == 8
+        assert body["prefix"] == expected_prefix
+        assert body["prefix"] != raw_key
         assert body["role"] == "approver"
         assert body["last_used_at"] is None
         assert body["revoked_at"] is None
-        raw_key = body["api_key"]
         assert raw_key.startswith("sos_")
         assert len(raw_key) >= len("sos_") + 40
         key_id = UUID(body["id"])
@@ -121,7 +124,7 @@ async def test_api_key_lifecycle_hash_only_storage_and_revocation(
             assert stored.key_hash == expected_hash
             assert stored.key_hash != raw_key
             assert raw_key not in stored.key_hash
-            assert stored.prefix == "sos_"
+            assert stored.prefix == expected_prefix
             row_values = {
                 column.name: getattr(stored, column.name) for column in ApiKey.__table__.columns
             }
@@ -142,7 +145,7 @@ async def test_api_key_lifecycle_hash_only_storage_and_revocation(
             "revoked_at",
         }
         assert items[0]["id"] == str(key_id)
-        assert items[0]["prefix"] == "sos_"
+        assert items[0]["prefix"] == expected_prefix
         assert items[0]["last_used_at"] is None
         assert items[0]["revoked_at"] is None
         assert raw_key not in listed.text
@@ -284,6 +287,52 @@ async def test_api_key_create_validation(
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/api-keys", headers=_bearer("admin-1"), json=payload)
     assert response.status_code == 422
+
+
+async def test_api_key_listing_preserves_legacy_sos_and_null_prefixes(
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_auth(monkeypatch)
+    org_id = await _seed_org(session_factory, "Legacy Org")
+    await _seed_membership(session_factory, org_id, "admin-1", "admin")
+    assert ApiKey.__table__.c.prefix.type.length is not None
+    assert ApiKey.__table__.c.prefix.type.length >= len("sos_a1b2")
+
+    legacy_raw_key = "sos_legacykey"
+    async with session_factory() as session:
+        session.add_all(
+            [
+                ApiKey(
+                    org_id=org_id,
+                    name="legacy-sos",
+                    prefix="sos_",
+                    key_hash=hashlib.sha256(legacy_raw_key.encode()).hexdigest(),
+                    role="approver",
+                    revoked=False,
+                ),
+                ApiKey(
+                    org_id=org_id,
+                    name="legacy-null",
+                    prefix=None,
+                    key_hash=hashlib.sha256(b"legacy-null-key").hexdigest(),
+                    role="viewer",
+                    revoked=False,
+                ),
+            ]
+        )
+        await session.commit()
+
+    app = _build_test_app(session_factory)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/api-keys", headers=_bearer("admin-1"))
+        legacy_auth = await client.get("/incidents", headers={"X-API-Key": legacy_raw_key})
+
+    assert response.status_code == 200, response.text
+    prefixes = {item["name"]: item["prefix"] for item in response.json()}
+    assert prefixes == {"legacy-sos": "sos_", "legacy-null": "sk_sentinel_"}
+    assert legacy_auth.status_code == 200, legacy_auth.text
 
 
 async def test_api_key_create_accepts_max_length_name(

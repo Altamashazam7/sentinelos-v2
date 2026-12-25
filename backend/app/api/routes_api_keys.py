@@ -13,8 +13,8 @@ from app.db import get_db
 from app.models import ApiKey, Role, utcnow
 from app.schemas import ApiKeyCreate, ApiKeyCreated, ApiKeyOut
 from app.security import (
-    API_KEY_DISPLAY_PREFIX,
     Principal,
+    api_key_display_prefix,
     generate_api_key,
     require_admin,
 )
@@ -75,7 +75,7 @@ async def create_api_key(
     api_key = ApiKey(
         org_id=principal.org_id,
         name=payload.name,
-        prefix=API_KEY_DISPLAY_PREFIX,
+        prefix=api_key_display_prefix(raw_key),
         key_hash=key_hash,
         role=payload.role.value,
         revoked=False,

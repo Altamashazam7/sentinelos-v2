@@ -16,7 +16,7 @@ just worker               # ARQ worker + 60s reconciliation sweep
 just frontend             # Vite dashboard on http://localhost:5173
 ```
 
-Run migrations (production Postgres): `uv run --directory backend alembic upgrade head`. Local SQLite initializes its schema automatically.
+Production (Railway API deploy) applies Alembic migrations automatically (`python -m app.railway_api` runs `alembic upgrade head` before Uvicorn); for manual/local Postgres runs: `uv run --directory backend alembic upgrade head`. Local SQLite initializes its schema automatically.
 
 Useful commands:
 

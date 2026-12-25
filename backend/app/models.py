@@ -554,7 +554,8 @@ class ApiKey(Base):
         nullable=False,
     )
     name: Mapped[str] = mapped_column(String(128), nullable=False)
-    # Short non-secret display prefix (for example ``sos_``) for key identification.
+    # Short non-secret display prefix (for example ``sos_a1b2``; legacy rows may be
+    # ``sos_`` or ``sk_sentinel_``) for key identification in Settings.
     prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # SHA-256 hex digest of the raw key. The raw key is shown once at creation and never stored.
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False)

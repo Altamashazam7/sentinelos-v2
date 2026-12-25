@@ -20,6 +20,7 @@ from app.api.routes_webhooks import router as webhooks_router
 from app.api.routes_ws import router as ws_router
 from app.db import dispose_db, init_db
 from app.security import close_ws_ticket_store
+from app.services.telemetry import configure_json_logging
 from app.settings import Settings, get_settings
 
 ALLOWED_CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
@@ -40,6 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         active_settings: Settings = getattr(application.state, "settings", None) or get_settings()
+        configure_json_logging("INFO")
         await init_db(active_settings)
         try:
             yield
