@@ -19,8 +19,9 @@ Properties enforced here:
 
 from __future__ import annotations
 
+import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -32,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.db import get_session_factory
 from app.models import (
     Incident,
+    IncidentSource,
     IncidentStatus,
     Organization,
     PatchAttempt,
@@ -55,9 +57,11 @@ from app.pipeline.stage_patch import (
 from app.schemas import RootCauseHypothesis
 from app.security import scrub_payload, scrub_text
 from app.services.billing import QuotaExceededError, enforce_monthly_quota
+from app.services.github_app import GitHubAppClient
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import MemoryMatch, query_similar_memories
 from app.services.output import truncate_output
+from app.services.telemetry import log_event
 from app.settings import Settings, get_settings
 
 MIN_PATCH_CONFIDENCE = 0.5
@@ -244,6 +248,122 @@ def _incident_source_payload(incident: Incident) -> tuple[str, str | None, str |
     return logs, stack_trace, diff, error_message
 
 
+def _payload_mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = payload.get(key)
+    return value if isinstance(value, Mapping) else {}
+
+
+def _github_log_target(
+    incident: Incident, repository: Repository | None
+) -> tuple[str, int, int | None] | None:
+    """Resolve (repo_full_name, run_id, installation_id) for a GitHub Actions failure."""
+
+    if incident.source != IncidentSource.GITHUB_ACTIONS.value:
+        return None
+    payload = (
+        incident.raw_payload_scrubbed if isinstance(incident.raw_payload_scrubbed, Mapping) else {}
+    )
+    run_id: int | None = None
+    candidates = (
+        payload.get("run_id"),
+        _payload_mapping(payload, "webhook").get("run_id"),
+        _payload_mapping(payload, "workflow_run").get("id"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, int) and candidate > 0:
+            run_id = candidate
+            break
+        if isinstance(candidate, str) and candidate.strip().isdigit():
+            parsed = int(candidate.strip())
+            if parsed > 0:
+                run_id = parsed
+                break
+    if run_id is None:
+        return None
+
+    full_name: str | None = repository.full_name if repository is not None else None
+    if not isinstance(full_name, str) or not full_name.strip():
+        nested = _payload_mapping(payload, "repository").get("full_name")
+        fallback = payload.get("full_name")
+        candidate_name = nested if isinstance(nested, str) else fallback
+        full_name = candidate_name if isinstance(candidate_name, str) else None
+    if not isinstance(full_name, str) or not full_name.strip():
+        return None
+
+    installation_id: int | None = (
+        repository.github_installation_id if repository is not None else None
+    )
+    if installation_id is None:
+        raw_installation = _payload_mapping(payload, "installation").get("id")
+        if isinstance(raw_installation, int) and not isinstance(raw_installation, bool):
+            installation_id = raw_installation
+    return full_name.strip(), run_id, installation_id
+
+
+def _github_logs_configured(settings: Settings) -> bool:
+    app_id = (settings.github_app_id or "").strip()
+    private_key = settings.github_app_private_key.get_secret_value().strip()
+    if app_id and private_key:
+        return True
+    return settings.sentinelos_env == "local" and bool(
+        settings.github_token.get_secret_value().strip()
+    )
+
+
+async def _fetch_github_actions_logs(
+    incident: Incident,
+    repository: Repository | None,
+    *,
+    settings: Settings,
+    github_client: GitHubAppClient | None,
+) -> str:
+    """Best-effort fetch of failed job logs; failures never crash ingestion."""
+
+    target = _github_log_target(incident, repository)
+    if target is None or not _github_logs_configured(settings):
+        return ""
+    full_name, run_id, installation_id = target
+    client = github_client if github_client is not None else GitHubAppClient(settings)
+    owns_client = github_client is None
+    try:
+        return await client.fetch_failed_workflow_run_logs(
+            repo_full_name=full_name,
+            run_id=run_id,
+            installation_id=installation_id,
+        )
+    except Exception as exc:
+        log_event(
+            "github_actions_log_fetch_failed",
+            level=logging.WARNING,
+            incident_id=str(incident.id),
+            repo_full_name=scrub_text(full_name)[:200],
+            run_id=run_id,
+            error_type=type(exc).__name__,
+            reason=scrub_text(str(exc))[:500],
+        )
+        return ""
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+def _store_fetched_github_logs(incident: Incident, fetched_logs: str) -> None:
+    """Persist scrubbed fetched job logs into the incident's evidence payload."""
+
+    if not isinstance(fetched_logs, str) or not fetched_logs.strip():
+        return
+    payload = (
+        dict(incident.raw_payload_scrubbed)
+        if isinstance(incident.raw_payload_scrubbed, Mapping)
+        else {}
+    )
+    payload["logs"] = scrub_text(fetched_logs)
+    scrubbed = scrub_payload(payload)
+    incident.raw_payload_scrubbed = scrubbed if isinstance(scrubbed, dict) else payload
+
+
 # ===========================================================================
 # Orchestrator
 # ===========================================================================
@@ -255,6 +375,7 @@ async def run_incident(
     repository_root: str | Path | None = None,
     sandbox_runner: SandboxRunner | None = None,
     router: LLMRouter | None = None,
+    github_client: GitHubAppClient | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     settings: Settings | None = None,
 ) -> IncidentRunResult:
@@ -277,6 +398,7 @@ async def run_incident(
             repository_root=repository_root,
             sandbox_runner=sandbox_runner,
             router=router,
+            github_client=github_client,
             factory=factory,
             settings=active_settings,
         )
@@ -331,6 +453,7 @@ async def _run_pipeline(
     repository_root: str | Path | None,
     sandbox_runner: SandboxRunner | None,
     router: LLMRouter | None,
+    github_client: GitHubAppClient | None,
     factory: async_sessionmaker[AsyncSession],
     settings: Settings,
 ) -> IncidentRunResult:
@@ -381,6 +504,14 @@ async def _run_pipeline(
             event_type=TimelineEventType.STAGE_START,
             message="Ingest started: building scrubbed evidence bundle",
         )
+        fetched_github_logs = await _fetch_github_actions_logs(
+            incident,
+            repository,
+            settings=settings,
+            github_client=github_client,
+        )
+        if fetched_github_logs:
+            _store_fetched_github_logs(incident, fetched_github_logs)
         logs, stack_trace, diff, error_message = _incident_source_payload(incident)
         evidence: EvidenceBundle = build_evidence_bundle(
             title=incident.title,
@@ -407,6 +538,7 @@ async def _run_pipeline(
                 "failing_tests": len(evidence.failing_tests),
                 "related_files": len(evidence.related_files),
                 "recent_commits": len(evidence.recent_commits),
+                "github_actions_logs_fetched": bool(fetched_github_logs),
             },
         )
 

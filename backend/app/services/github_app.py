@@ -44,12 +44,20 @@ MAX_PR_BODY_CHARS = 60_000
 MAX_COMMENT_CHARS = 60_000
 MAX_LOG_EXCERPT_CHARS = 12_000
 MAX_FEEDBACK_REASON_CHARS = 2_000
+MAX_FAILED_JOBS_TO_FETCH = 3
+GITHUB_LOG_TIMEOUT_SECONDS = 20.0
+MAX_LOG_REDIRECTS = 3
+MAX_JOB_LOG_DOWNLOAD_BYTES = 1_000_000
+MAX_JOB_LOG_TAIL_BYTES = 100_000
+JOB_LOG_CHUNK_BYTES = 16_384
+_LOG_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _FORBIDDEN_BRANCHES = frozenset({"main", "master"})
 WORKTREE_BRANCH_PREFIX_FOR_GITHUB = "sentinelos/fix-"
 _REPO_FULL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _PR_PERMISSIONS: dict[str, str] = {"contents": "write", "pull_requests": "write"}
 _PUSH_PERMISSIONS: dict[str, str] = {"contents": "write"}
 _COMMENT_PERMISSIONS: dict[str, str] = {"issues": "write"}
+_ACTIONS_READ_PERMISSIONS: dict[str, str] = {"actions": "read"}
 
 
 class GitHubError(RuntimeError):
@@ -341,6 +349,161 @@ class GitHubAppClient:
             permissions=permissions or _PUSH_PERMISSIONS,
             repository_full_name=full_name,
         )
+
+    async def fetch_failed_workflow_run_logs(
+        self,
+        *,
+        repo_full_name: str,
+        run_id: int,
+        installation_id: int | None = None,
+        max_failed_jobs: int = MAX_FAILED_JOBS_TO_FETCH,
+        max_log_chars: int = MAX_JOB_LOG_TAIL_BYTES,
+    ) -> str:
+        """Download scrubbed logs for failed jobs of one workflow run.
+
+        Uses an installation token with ``actions: read`` for the jobs listing and
+        log download request. GitHub responds to the logs endpoint with a redirect to
+        a short-lived signed URL; redirects are followed manually without forwarding
+        the GitHub ``Authorization`` header, so tokens never leak cross-origin.
+        Downloads are bounded and only the tail of each job log is returned.
+        """
+
+        full_name = _validate_repo_full_name(repo_full_name)
+        if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+            raise GitHubValidationError("run_id must be a positive integer")
+        if (
+            isinstance(max_failed_jobs, bool)
+            or not isinstance(max_failed_jobs, int)
+            or max_failed_jobs < 1
+        ):
+            raise GitHubValidationError("max_failed_jobs must be a positive integer")
+        if (
+            isinstance(max_log_chars, bool)
+            or not isinstance(max_log_chars, int)
+            or max_log_chars < 1
+        ):
+            raise GitHubValidationError("max_log_chars must be a positive integer")
+
+        token = await self._app_token_for(
+            installation_id,
+            permissions=_ACTIONS_READ_PERMISSIONS,
+            repository_full_name=full_name,
+        )
+        jobs_url = (
+            f"{self.api_base_url}/repos/{full_name}/actions/runs/{run_id}/jobs"
+            "?filter=latest&per_page=100"
+        )
+        data = await self._request_json("GET", jobs_url, token=token, expected_statuses=(200,))
+        raw_jobs = data.get("jobs")
+        if not isinstance(raw_jobs, list):
+            raise GitHubUnavailableError("GitHub API returned an unexpected jobs response")
+
+        failed_job_ids: list[int] = []
+        for job in raw_jobs:
+            if not isinstance(job, Mapping):
+                continue
+            if str(job.get("conclusion") or "").strip().lower() != "failure":
+                continue
+            job_id = job.get("id")
+            if isinstance(job_id, bool) or not isinstance(job_id, int) or job_id <= 0:
+                continue
+            failed_job_ids.append(job_id)
+            if len(failed_job_ids) >= max_failed_jobs:
+                break
+
+        parts: list[str] = []
+        for job_id in failed_job_ids:
+            logs_url = f"{self.api_base_url}/repos/{full_name}/actions/jobs/{job_id}/logs"
+            logs = await self._fetch_job_log_tail(
+                token=token,
+                url=logs_url,
+                max_log_chars=max_log_chars,
+            )
+            if logs.strip():
+                parts.append(logs)
+        return "\n\n".join(parts)
+
+    async def _fetch_job_log_tail(
+        self,
+        *,
+        token: str,
+        url: str,
+        max_log_chars: int,
+    ) -> str:
+        """GET one job log stream with manual, auth-stripped redirect handling."""
+
+        client = self._client()
+        timeout = min(float(self.timeout_seconds), GITHUB_LOG_TIMEOUT_SECONDS)
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {token}",
+            "Accept": GITHUB_ACCEPT,
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            "User-Agent": "SentinelOS",
+        }
+        current_url = url
+        for redirect_count in range(MAX_LOG_REDIRECTS + 1):
+            try:
+                async with client.stream(
+                    "GET",
+                    current_url,
+                    headers=headers,
+                    timeout=timeout,
+                    follow_redirects=False,
+                ) as response:
+                    status_code = response.status_code
+                    if status_code in _LOG_REDIRECT_STATUSES:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise GitHubUnavailableError(
+                                "GitHub Actions job log redirect was missing a Location header"
+                            )
+                        next_url = str(response.url.join(location))
+                        if httpx.URL(next_url).scheme not in {"http", "https"}:
+                            raise GitHubUnavailableError(
+                                "GitHub Actions job log redirect used an unsupported URL scheme"
+                            )
+                        if redirect_count >= MAX_LOG_REDIRECTS:
+                            raise GitHubUnavailableError(
+                                "GitHub Actions job log download exceeded the redirect limit"
+                            )
+                        # The redirect target is a separate signed storage host:
+                        # never forward the GitHub bearer token (or any credential).
+                        headers = {"Accept": "*/*", "User-Agent": "SentinelOS"}
+                        current_url = next_url
+                        continue
+                    if status_code != 200:
+                        raise GitHubUnavailableError(
+                            f"GitHub Actions job log download failed with HTTP {status_code}"
+                        )
+
+                    tail = bytearray()
+                    downloaded = 0
+                    async for chunk in response.aiter_bytes(chunk_size=JOB_LOG_CHUNK_BYTES):
+                        if not chunk:
+                            continue
+                        remaining = MAX_JOB_LOG_DOWNLOAD_BYTES - downloaded
+                        if remaining <= 0:
+                            break
+                        if len(chunk) > remaining:
+                            chunk = chunk[:remaining]
+                        downloaded += len(chunk)
+                        tail.extend(chunk)
+                        if len(tail) > MAX_JOB_LOG_TAIL_BYTES:
+                            del tail[:-MAX_JOB_LOG_TAIL_BYTES]
+                        if downloaded >= MAX_JOB_LOG_DOWNLOAD_BYTES:
+                            break
+                    decoded = bytes(tail).decode("utf-8", errors="replace")
+                    cleaned = scrub_text(decoded)
+                    if len(cleaned) > max_log_chars:
+                        cleaned = cleaned[-max_log_chars:]
+                    return cleaned
+            except GitHubUnavailableError:
+                raise
+            except httpx.HTTPError as exc:
+                raise GitHubUnavailableError(
+                    f"GitHub Actions job log download is UNAVAILABLE: {type(exc).__name__}"
+                ) from exc
+        raise GitHubUnavailableError("GitHub Actions job log download exceeded the redirect limit")
 
     async def create_pull_request(
         self,
