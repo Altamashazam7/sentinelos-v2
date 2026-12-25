@@ -1956,6 +1956,341 @@ async def test_daytona_dependency_install_timeout_blocks_honestly(checkout: Path
     assert active_sandbox_counts() == {}
 
 
+async def test_docker_metadata_generation_failure_falls_back_to_src_pythonpath(
+    checkout: Path,
+) -> None:
+    (checkout / "src").mkdir()
+    (checkout / "src" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    pip_commands: list[list[str]] = []
+    pytest_commands: list[list[str]] = []
+    pytest_runs = 0
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal pytest_runs
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip install" in joined:
+            pip_commands.append(args)
+            return _command_result(
+                1,
+                "",
+                f"ERROR: build failed\nerror: metadata-generation-failed\ntoken={FAKE_SECRET}",
+            )
+        if "pytest --version" in joined:
+            pytest_commands.append(args)
+            return _command_result(0, "pytest 9.2.0")
+        if "apply_patch.py" in joined:
+            return _command_result(0, "applied patch")
+        if "pytest" in joined:
+            pytest_commands.append(args)
+            pytest_runs += 1
+            if pytest_runs == 1:
+                return _command_result(1, "FAILED AssertionError", "AssertionError")
+            if pytest_runs == 2:
+                return _command_result(0, "1 passed")
+            return _command_result(0, "existing passed")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    assert result.red_before_pass is True
+    assert result.green_after_pass is True
+    assert result.existing_tests_pass is True
+    assert result.environment_error is None
+    assert len(pip_commands) == 1
+    assert len(pytest_commands) == 4  # probe + red + green + existing
+    assert all("PYTHONPATH=src:." in args for args in pytest_commands)
+    assert "metadata-generation-failed" in result.stderr
+    assert "WARNING" in result.stderr
+    assert "PYTHONPATH=src:." in result.stderr
+    assert FAKE_SECRET not in result.stderr
+    assert "[REDACTED:" in result.stderr
+    assert executor.cleanup_calls()
+    assert active_sandbox_counts() == {}
+
+
+async def test_docker_metadata_fallback_installs_requirements_and_uses_flat_pythonpath(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    pip_commands: list[list[str]] = []
+    pytest_commands: list[list[str]] = []
+    pytest_runs = 0
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal pytest_runs
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip install" in joined:
+            pip_commands.append(args)
+            if "-e" in args:
+                return _command_result(1, "", "error: metadata-generation-failed")
+            return _command_result(0)
+        if "pytest --version" in joined:
+            pytest_commands.append(args)
+            return _command_result(0, "pytest 9.2.0")
+        if "apply_patch.py" in joined:
+            return _command_result(0, "applied patch")
+        if "pytest" in joined:
+            pytest_commands.append(args)
+            pytest_runs += 1
+            if pytest_runs == 1:
+                return _command_result(1, "FAILED AssertionError", "AssertionError")
+            if pytest_runs == 2:
+                return _command_result(0, "1 passed")
+            return _command_result(0, "existing passed")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    assert result.environment_error is None
+    assert len(pip_commands) == 2
+    assert any("-r" in args and "requirements.txt" in args for args in pip_commands)
+    assert len(pytest_commands) == 4
+    assert all("PYTHONPATH=." in args for args in pytest_commands)
+    assert all("PYTHONPATH=src:." not in args for args in pytest_commands)
+    assert "metadata-generation-failed" in result.stderr
+
+
+async def test_docker_metadata_fallback_still_fails_closed_when_requirements_fail(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    (checkout / "requirements.txt").write_text("werkzeug\n", encoding="utf-8")
+    pytest_seen = False
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal pytest_seen
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip install" in joined:
+            if "-e" in args:
+                return _command_result(1, "", "error: metadata-generation-failed")
+            return _command_result(1, "", f"ERROR: requirements failed token={FAKE_SECRET}")
+        if "pytest" in joined:
+            pytest_seen = True
+            return _command_result(1, "FAILED", "AssertionError")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert pytest_seen is False
+    assert result.validated is False
+    assert result.red_before_pass is False
+    assert result.environment_error is not None
+    assert result.environment_error.startswith("dependency installation failed")
+    assert "requirements install (requirements.txt)" in result.environment_error
+    assert "metadata-generation-failed" in result.stderr
+    assert FAKE_SECRET not in result.environment_error
+    assert FAKE_SECRET not in result.stderr
+    assert executor.cleanup_calls()
+    assert active_sandbox_counts() == {}
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected_fragment"),
+    [
+        (
+            4,
+            "",
+            "ModuleNotFoundError: No module named 'urllib3'",
+            "ModuleNotFoundError",
+        ),
+        (
+            2,
+            "ERROR collecting tests/test_regression.py",
+            "",
+            "collection",
+        ),
+    ],
+)
+async def test_docker_metadata_fallback_fails_closed_on_module_or_collection_error(
+    checkout: Path,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected_fragment: str,
+) -> None:
+    (checkout / "src").mkdir()
+    (checkout / "src" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+
+    def handler(args: list[str], index: int) -> Any:
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip install" in joined:
+            return _command_result(1, "", "error: metadata-generation-failed")
+        if "pytest --version" in joined:
+            assert "PYTHONPATH=src:." in args
+            return _command_result(0, "pytest 9.2.0")
+        if "pytest" in joined:
+            assert "PYTHONPATH=src:." in args
+            return _command_result(returncode, stdout, stderr)
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.validated is False
+    assert result.red_before_pass is False
+    assert result.green_after_pass is None
+    assert result.existing_tests_pass is None
+    assert result.environment_error is not None
+    assert expected_fragment in result.environment_error
+    assert "Sandbox environment error" in result.stderr
+    assert executor.cleanup_calls()
+
+
+async def test_docker_metadata_fallback_fails_closed_when_pytest_is_missing(
+    checkout: Path,
+) -> None:
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    regression_seen = False
+
+    def handler(args: list[str], index: int) -> Any:
+        nonlocal regression_seen
+        del index
+        if args[:2] != ["docker", "exec"]:
+            return None
+        joined = " ".join(args)
+        if "workspace-src" in joined:
+            return _command_result(0)
+        if "pip install" in joined:
+            return _command_result(1, "", "error: metadata-generation-failed")
+        if "pytest --version" in joined:
+            return _command_result(1, "", "No module named pytest")
+        if "pytest" in joined:
+            regression_seen = True
+            return _command_result(1, "FAILED", "AssertionError")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert regression_seen is False
+    assert result.validated is False
+    assert result.red_before_pass is False
+    assert result.environment_error is not None
+    assert "No module named pytest" in result.environment_error
+    assert executor.cleanup_calls()
+
+
+async def test_daytona_metadata_generation_failure_falls_back_to_src_pythonpath(
+    checkout: Path,
+) -> None:
+    (checkout / "src").mkdir()
+    (checkout / "src" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+    pip_commands: list[str] = []
+    pytest_commands: list[str] = []
+    pytest_runs = 0
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        nonlocal pytest_runs
+        del process
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pip install" in command:
+            pip_commands.append(command)
+            return FakeExecResponse(
+                1,
+                "",
+                f"ERROR: build failed\nerror: metadata-generation-failed\ntoken={FAKE_SECRET}",
+            )
+        if "pytest --version" in command:
+            pytest_commands.append(command)
+            return FakeExecResponse(0, "pytest 9.2.0")
+        if "apply_patch.py" in command:
+            return FakeExecResponse(0, "applied patch")
+        if "pytest" in command:
+            pytest_commands.append(command)
+            pytest_runs += 1
+            if pytest_runs == 1:
+                return FakeExecResponse(1, "FAILED AssertionError")
+            if pytest_runs == 2:
+                return FakeExecResponse(0, "1 passed")
+            return FakeExecResponse(0, "existing passed")
+        return FakeExecResponse(0)
+
+    client = FakeDaytonaClient(handler)
+    result = await _daytona_runner(client).run_red_green(_make_request(checkout))
+
+    assert result.validated is True
+    assert result.red_before_pass is True
+    assert result.green_after_pass is True
+    assert result.existing_tests_pass is True
+    assert result.environment_error is None
+    assert len(pip_commands) == 1
+    assert len(pytest_commands) == 4
+    assert all("PYTHONPATH=src:." in command for command in pytest_commands)
+    assert "metadata-generation-failed" in result.stderr
+    assert "WARNING" in result.stderr
+    assert FAKE_SECRET not in result.stderr
+    assert "[REDACTED:" in result.stderr
+    assert client.events == ["create", "stop", "delete"]
+    assert active_sandbox_counts() == {}
+
+
+async def test_daytona_metadata_fallback_fails_closed_on_module_not_found_exit4(
+    checkout: Path,
+) -> None:
+    (checkout / "src").mkdir()
+    (checkout / "src" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (checkout / "pyproject.toml").write_text("[project]\nname = 'calc'\n", encoding="utf-8")
+
+    async def handler(command: str, process: FakeDaytonaProcess) -> FakeExecResponse:
+        del process
+        if command.startswith("mkdir -p"):
+            return FakeExecResponse(0)
+        if "pip install" in command:
+            return FakeExecResponse(1, "", "error: metadata-generation-failed")
+        if "pytest --version" in command:
+            assert "PYTHONPATH=src:." in command
+            return FakeExecResponse(0, "pytest 9.2.0")
+        if "pytest" in command:
+            assert "PYTHONPATH=src:." in command
+            return FakeExecResponse(
+                4,
+                "",
+                "ModuleNotFoundError: No module named 'urllib3'",
+            )
+        return FakeExecResponse(0)
+
+    client = FakeDaytonaClient(handler)
+    result = await _daytona_runner(client).run_red_green(_make_request(checkout))
+
+    assert result.validated is False
+    assert result.red_before_pass is False
+    assert result.environment_error is not None
+    assert "ModuleNotFoundError" in result.environment_error
+    assert "Sandbox environment error" in result.stderr
+    assert client.events == ["create", "stop", "delete"]
+    assert active_sandbox_counts() == {}
+
+
 # ===========================================================================
 # Opt-in real Docker integration test
 # ===========================================================================

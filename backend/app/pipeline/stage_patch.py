@@ -104,6 +104,7 @@ _HUNK_HEADER_RE = re.compile(
 )
 
 INVALID_DIFF_FAILURE_PREFIX = "invalid unified diff:"
+REGRESSION_TEST_COLLISION_FAILURE_PREFIX = "regression test path collision:"
 _DIFF_META_PREFIXES: tuple[str, ...] = (
     "index ",
     "new file mode ",
@@ -593,6 +594,29 @@ def _check_checkout_file(
         raise RepositoryPathError("new files are only allowed as regression tests under tests/")
 
 
+def _regression_test_collision_reason(
+    checkout_resolved: Path,
+    relative_path: str,
+) -> str | None:
+    """Reject any ``regression_test_path`` that already exists in the checkout."""
+
+    try:
+        resolved = checkout_resolved.joinpath(*relative_path.split("/")).resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(checkout_resolved) or resolved == checkout_resolved:
+        return None
+    if resolved.exists() or resolved.is_symlink():
+        return (
+            f"regression_test_path '{relative_path}' already exists in the checkout; "
+            "regression_test_path must always be a new standalone "
+            "test_sentinelos_regression_*.py file (for example "
+            "tests/test_sentinelos_regression_<short_slug>.py); never overwrite, "
+            "reuse, or append to an existing test file"
+        )
+    return None
+
+
 # ===========================================================================
 # Validation
 # ===========================================================================
@@ -794,6 +818,15 @@ def validate_patch_proposal(
             lines_changed=lines_changed,
             test_path=test_path,
         )
+    collision_reason = _regression_test_collision_reason(checkout_resolved, test_path)
+    if collision_reason is not None:
+        block(
+            f"{REGRESSION_TEST_COLLISION_FAILURE_PREFIX} {collision_reason}",
+            target_files=normalized_declared,
+            files_changed=files_changed,
+            lines_changed=lines_changed,
+            test_path=test_path,
+        )
 
     return ValidatedPatch(
         unified_diff=diff_text,
@@ -866,6 +899,31 @@ def is_invalid_diff_failure(failure: PatchValidationFailure) -> bool:
     return failure.reason.startswith(INVALID_DIFF_FAILURE_PREFIX)
 
 
+def is_regression_test_collision_failure(failure: PatchValidationFailure) -> bool:
+    """True when a proposal reused an existing ``regression_test_path``."""
+
+    return failure.reason.startswith(REGRESSION_TEST_COLLISION_FAILURE_PREFIX)
+
+
+def build_regression_test_collision_retry_feedback(reason: str) -> str:
+    """Retry instruction requiring a new standalone regression test file."""
+
+    return (
+        "Previous patch attempt was rejected because regression_test_path already "
+        "exists in the repository checkout.\n"
+        f"Exact validation error: {scrub_text(reason)}\n"
+        "Choose a new standalone test_sentinelos_regression_<short_slug>.py path "
+        "under tests/ (for example tests/test_sentinelos_regression_<short_slug>.py "
+        "or <existing_test_dir>/test_sentinelos_regression_<short_slug>.py). "
+        "Never overwrite, reuse, or append to an existing test file; never overwrite "
+        "an existing test file (for example, never target an existing "
+        "tests/test_<name>.py). Put all required imports and the complete regression "
+        "test in regression_test_code. Do not list regression_test_path in "
+        "target_files unless unified_diff also modifies it, and return the complete "
+        "PatchProposal JSON object."
+    )
+
+
 def build_invalid_diff_retry_feedback(reason: str) -> str:
     """Explicit retry instruction carrying the exact parser error back to the model."""
 
@@ -901,13 +959,22 @@ Return ONLY a single JSON object with these exact keys and no others:
   `--- a/app/module.py`, `+++ b/app/module.py`, `@@ -10,2 +10,2 @@`)
 - "target_files": list of repo-relative POSIX paths modified by the diff
   (do not list regression_test_path unless unified_diff also modifies it)
-- "regression_test_path": repo-relative path for the regression test under tests/
-- "regression_test_code": complete focused regression test source code
+- "regression_test_path": repo-relative path for a new standalone regression test
+  file under tests/ or the repository's existing test directory (prefer
+  `tests/test_sentinelos_regression_<short_slug>.py`). The path must not already
+  exist in the checkout; never overwrite, append to, or reuse an existing test file
+- "regression_test_code": complete focused regression test source code, including
+  every import it needs
 - "explanation": short explanation of the change (may be empty)
 
 Hard guardrails (violations block the incident before sandboxing):
 - Only modify files that already exist inside the repository, or create new test
   files under `tests/`.
+- `regression_test_path` must always be a new standalone test file (for example
+  `tests/test_sentinelos_regression_<short_slug>.py` or
+  `<existing_test_dir>/test_sentinelos_regression_<short_slug>.py`); reusing or
+  overwriting an existing test file is rejected. Never overwrite an existing test
+  file; include all imports in `regression_test_code`.
 - Never touch `.github/`, `.git/`, `.env*`, private keys/credentials, or lockfiles
   (uv.lock, package-lock.json, poetry.lock, yarn.lock, pnpm-lock.yaml, go.sum).
 - Keep the change minimal: respect the configured max files and max changed lines.
@@ -943,6 +1010,11 @@ def build_patch_user_prompt(
         "`+++ b/path`, `@@ -old_start,old_count +new_start,new_count @@` hunks). "
         "Never use Codex/apply_patch markers (`*** Begin Patch`, `*** End Patch`, "
         "`*** Update File:`, `*** End of File ***`).",
+        "Regression test file: regression_test_path must be a new standalone test "
+        "file that does not already exist (prefer "
+        "`tests/test_sentinelos_regression_<short_slug>.py`); never overwrite, reuse, "
+        "or append to an existing test file. Include all imports and the complete "
+        "regression test in regression_test_code.",
         "",
         "Incident evidence bundle (JSON):",
         evidence.compact_json(),

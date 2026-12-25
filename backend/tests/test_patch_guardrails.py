@@ -45,6 +45,9 @@ from app.pipeline.stage_patch import (
     PatchGuardrailError,
     build_invalid_diff_retry_feedback,
     build_patch_user_prompt,
+    build_regression_test_collision_retry_feedback,
+    is_invalid_diff_failure,
+    is_regression_test_collision_failure,
     normalize_patch_text,
     parse_unified_diff,
     sha256_text,
@@ -637,6 +640,74 @@ def test_target_files_may_include_separate_regression_test_path(checkout: Path) 
             repository_root=checkout,
         )
     assert "invalid regression_test_path" in exc_info.value.failure.reason
+
+
+def test_existing_regression_test_path_is_rejected_with_new_standalone_feedback(
+    checkout: Path,
+) -> None:
+    test_file = checkout / "tests" / "test_recipes.py"
+    original = "from unittest import TestCase\n\nclass RecipeTests(TestCase):\n    pass\n"
+    test_file.write_text(original, encoding="utf-8")
+    diff = _single_file_diff("app/charges.py")
+
+    with pytest.raises(PatchGuardrailError) as exc_info:
+        validate_patch_proposal(
+            _proposal(
+                diff=diff,
+                target_files=["app/charges.py"],
+                test_path="tests/test_recipes.py",
+            ),
+            checkout,
+            repository_root=checkout,
+        )
+
+    failure = exc_info.value.failure
+    assert is_regression_test_collision_failure(failure) is True
+    assert is_invalid_diff_failure(failure) is False
+    reason = failure.reason
+    assert "regression_test_path" in reason
+    assert "tests/test_recipes.py" in reason
+    assert "already exists" in reason
+    assert "new standalone" in reason
+    assert "test_sentinelos_regression_*.py" in reason
+    assert "never overwrite" in reason
+    # Validation is strictly read-only and never mutates the existing test file.
+    assert test_file.read_text(encoding="utf-8") == original
+
+    feedback = build_regression_test_collision_retry_feedback(reason)
+    assert "regression_test_path" in feedback
+    assert "tests/test_sentinelos_regression_<short_slug>.py" in feedback
+    assert "Never overwrite" in feedback
+    assert "imports" in feedback
+    assert "tests/test_recipes.py" in feedback
+
+    # A brand-new standalone regression file with the recommended prefix is accepted.
+    validated = validate_patch_proposal(
+        _proposal(
+            diff=diff,
+            target_files=["app/charges.py"],
+            test_path="tests/test_sentinelos_regression_charge.py",
+        ),
+        checkout,
+        repository_root=checkout,
+    )
+    assert validated.regression_test_path == "tests/test_sentinelos_regression_charge.py"
+
+
+def test_patch_prompts_require_new_standalone_regression_test_file() -> None:
+    assert "test_sentinelos_regression_" in PATCH_SYSTEM_PROMPT
+    assert "new standalone" in PATCH_SYSTEM_PROMPT.lower()
+    assert "never overwrite" in PATCH_SYSTEM_PROMPT.lower()
+    user_prompt = build_patch_user_prompt(
+        evidence=EvidenceBundle(title="Crash in charge"),
+        diagnosis=_hypothesis(),
+        attempt_number=1,
+        max_diff_files=3,
+        max_diff_lines=200,
+    )
+    assert "test_sentinelos_regression_" in user_prompt
+    assert "does not already exist" in user_prompt
+    assert "never overwrite" in user_prompt.lower()
 
 
 def test_patch_system_prompt_requires_context_prefix_and_target_file_accuracy() -> None:
@@ -1382,6 +1453,75 @@ async def test_orchestrator_retries_invalid_diff_with_parser_feedback(
     assert warnings[0].stage == "patch"
     assert warnings[0].payload_json is not None
     assert "invalid unified diff" in warnings[0].payload_json["reason"]
+
+
+async def test_orchestrator_retries_regression_test_collision_with_new_file_feedback(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(monkeypatch, MAX_PATCH_RETRIES="1")
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+    existing_test = checkout / "tests" / "test_recipes.py"
+    existing_test.write_text(
+        "from unittest import TestCase\n\nclass RecipeTests(TestCase):\n    pass\n",
+        encoding="utf-8",
+    )
+
+    router = FakeRouter(
+        [
+            _hypothesis(),
+            _proposal(
+                target_files=["app/charges.py"],
+                test_path="tests/test_recipes.py",
+            ),
+            _proposal(
+                target_files=["app/charges.py"],
+                test_path="tests/test_sentinelos_regression_charge.py",
+            ),
+        ]
+    )
+    runner = FakeSandboxRunner([_ok_sandbox()])
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=router,  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.AWAITING_APPROVAL
+    assert result.attempts == 2
+    assert router.tasks == ["diagnose", "patch", "patch"]
+    assert "Patch generation attempt 2" in router.prompts[2]
+    feedback = router.prompts[2]
+    assert "regression_test_path" in feedback
+    assert "already exists" in feedback
+    assert "test_sentinelos_regression_" in feedback
+    assert "Never overwrite" in feedback
+    assert "tests/test_recipes.py" in feedback
+    assert "regression test path collision" in feedback
+    # Only the new standalone file reached the sandbox.
+    assert len(runner.requests) == 1
+    assert runner.requests[0].regression_test_path == ("tests/test_sentinelos_regression_charge.py")
+    assert existing_test.read_text(encoding="utf-8").endswith("pass\n")
+
+    attempts = await _fetch_patch_attempts(session_factory, incident_id)
+    assert [attempt.status for attempt in attempts] == [
+        PatchStatus.BLOCKED.value,
+        PatchStatus.VALIDATED.value,
+    ]
+    assert attempts[0].block_reason is not None
+    assert "regression test path collision" in attempts[0].block_reason
+    timeline = await _fetch_timeline(session_factory, incident_id)
+    warnings = [event for event in timeline if event.event_type == TimelineEventType.WARNING.value]
+    assert len(warnings) == 1
+    assert warnings[0].stage == "patch"
+    assert warnings[0].payload_json is not None
+    assert warnings[0].payload_json["regression_test_path"] == "tests/test_recipes.py"
 
 
 async def test_orchestrator_blocks_after_invalid_diff_retries_are_exhausted(

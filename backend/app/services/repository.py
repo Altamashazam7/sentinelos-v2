@@ -98,6 +98,8 @@ MAX_SYMBOL_RESULTS = 12
 MAX_SYMBOL_FILES_SCANNED = 1200
 MAX_SYMBOL_FILE_BYTES = 512_000
 MAX_SYMBOL_TOTAL_SCAN_BYTES = 8_000_000
+SYMBOL_SNIPPET_MAX_LINES = 120
+SYMBOL_SNIPPET_MAX_CHARS = 6000
 
 _QUERY_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _SYMBOL_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,63}")
@@ -949,6 +951,14 @@ def _is_link_path(path: Path) -> bool:
         return True
 
 
+def _symbol_definition_snippet(source_lines: Sequence[str], line_number: int) -> str:
+    """Return a bounded window starting at ``line_number`` (~120 lines max)."""
+
+    start = max(0, line_number - 1)
+    window = source_lines[start : start + SYMBOL_SNIPPET_MAX_LINES]
+    return _truncate_text(scrub_text("\n".join(window)), SYMBOL_SNIPPET_MAX_CHARS)
+
+
 def find_symbol_definitions(
     checkout: str | Path,
     text: str,
@@ -1040,8 +1050,9 @@ def find_symbol_definitions(
             if b"\x00" in raw[:4096]:
                 continue
             source_text = raw.decode("utf-8", errors="ignore")
+            source_lines = source_text.splitlines()
             rel_path = candidate_file.relative_to(checkout_resolved).as_posix()
-            for line_number, line in enumerate(source_text.splitlines(), 1):
+            for line_number, line in enumerate(source_lines, 1):
                 match = _PY_DEF_LINE_RE.match(line)
                 kind = "def"
                 if match is None:
@@ -1061,7 +1072,7 @@ def find_symbol_definitions(
                     kind=kind,
                     file=rel_path,
                     line=line_number,
-                    snippet=scrub_text(line.strip())[:240],
+                    snippet=_symbol_definition_snippet(source_lines, line_number),
                 )
                 matches.append((rank, rel_path, line_number, definition))
 

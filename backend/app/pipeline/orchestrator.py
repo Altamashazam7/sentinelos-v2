@@ -50,9 +50,11 @@ from app.pipeline.stage_patch import (
     PatchGenerationResult,
     ValidatedPatch,
     build_invalid_diff_retry_feedback,
+    build_regression_test_collision_retry_feedback,
     collect_source_context,
     generate_patch,
     is_invalid_diff_failure,
+    is_regression_test_collision_failure,
 )
 from app.schemas import RootCauseHypothesis
 from app.security import scrub_payload, scrub_text
@@ -789,6 +791,36 @@ async def _run_pipeline(
                             ),
                             "reason": failure.reason,
                             "diff_sha256": failure.diff_sha256,
+                        },
+                    )
+                    continue
+                if (
+                    failure is not None
+                    and is_regression_test_collision_failure(failure)
+                    and attempt_number < max_attempts
+                ):
+                    previous_failure = build_regression_test_collision_retry_feedback(
+                        failure.reason
+                    )
+                    await _transition(
+                        session,
+                        incident,
+                        IncidentStatus.PATCHING,
+                        stage="patch",
+                        event_type=TimelineEventType.WARNING,
+                        message=(
+                            f"Patch attempt {attempt_number} reused an existing regression "
+                            f"test file; retrying ({attempt_number + 1}/{max_attempts})"
+                        ),
+                        payload={
+                            "attempt_number": attempt_number,
+                            "patch_attempt_id": (
+                                str(blocked_row.id) if blocked_row is not None else None
+                            ),
+                            "reason": failure.reason,
+                            "diff_sha256": failure.diff_sha256,
+                            "test_sha256": failure.test_sha256,
+                            "regression_test_path": failure.regression_test_path,
                         },
                     )
                     continue

@@ -524,6 +524,69 @@ def test_find_symbol_definitions_locates_real_module_and_attaches_evidence(
     assert repository.find_symbol_definitions(checkout, "the and with") == []
 
 
+def test_find_symbol_definitions_returns_bounded_wider_function_window(
+    repo_root: Path,
+) -> None:
+    checkout = repo_root / "wide-symbols-checkout"
+    (checkout / "pkg").mkdir(parents=True)
+    body_lines = ["def long_runner(value):"]
+    body_lines.extend(f"    step_{step} = value + {step}" for step in range(180))
+    body_lines.append("    return value")
+    (checkout / "pkg" / "longmod.py").write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+
+    found = repository.find_symbol_definitions(
+        checkout,
+        "AssertionError in long_runner",
+        title="long_runner returns wrong value",
+        repository_root=repo_root,
+    )
+    match = next(item for item in found if item.symbol == "long_runner")
+    snippet = match.snippet
+    assert snippet.startswith("def long_runner(value):")
+    assert "step_90 = value + 90" in snippet
+    assert "step_179" not in snippet
+    assert len(snippet.splitlines()) <= repository.SYMBOL_SNIPPET_MAX_LINES
+    assert len(snippet) <= repository.SYMBOL_SNIPPET_MAX_CHARS
+    assert len(snippet) > 240
+
+    bundle = stage_ingest.build_evidence_bundle(
+        title="long_runner returns wrong value",
+        logs=(
+            "FAILED tests/test_long.py::test_long - AssertionError\n"
+            "ValueError: long_runner produced an unexpected result\n"
+        ),
+        checkout=checkout,
+        repository_root=repo_root,
+    )
+    evidence = next(item for item in bundle.symbol_definitions if item.symbol == "long_runner")
+    assert len(evidence.snippet) > 240
+    assert "step_90 = value + 90" in evidence.snippet
+    assert len(evidence.snippet) <= repository.SYMBOL_SNIPPET_MAX_CHARS
+    assert "step_90 = value + 90" in bundle.compact_json()
+    assert "step_90 = value + 90" in bundle.render_text()
+
+
+def test_symbol_definition_snippet_is_capped_by_chars_safely(repo_root: Path) -> None:
+    checkout = repo_root / "huge-symbols-checkout"
+    (checkout / "pkg").mkdir(parents=True)
+    body_lines = ["def huge_runner(value):"]
+    body_lines.extend(f"    value += 1  # {'x' * 200}" for _ in range(120))
+    body_lines.append("    return value")
+    (checkout / "pkg" / "huge.py").write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+
+    found = repository.find_symbol_definitions(
+        checkout,
+        "AssertionError in huge_runner",
+        title="huge_runner fails",
+        repository_root=repo_root,
+    )
+    match = next(item for item in found if item.symbol == "huge_runner")
+    assert match.snippet.startswith("def huge_runner(value):")
+    assert len(match.snippet) <= repository.SYMBOL_SNIPPET_MAX_CHARS
+    assert len(match.snippet.splitlines()) <= repository.SYMBOL_SNIPPET_MAX_LINES
+    assert "...[truncated]" in match.snippet
+
+
 def test_get_recent_commits_metadata_scrubbing_and_path_filters(
     repo_root: Path, git_checkout: dict[str, Any]
 ) -> None:

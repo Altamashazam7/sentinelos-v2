@@ -273,6 +273,37 @@ class PythonDependencyPlan:
 class _BootstrapOutcome:
     proceed: bool
     installed: bool
+    fallback_pythonpath: str | None = None
+
+
+_METADATA_GENERATION_FAILED_RE = re.compile(
+    r"metadata[-_ ]generation[-_ ]failed",
+    re.IGNORECASE,
+)
+
+
+def _has_metadata_generation_failure(result: CommandResult | None) -> bool:
+    if result is None:
+        return False
+    output = "\n".join(part for part in (result.stderr, result.stdout) if part)
+    return bool(_METADATA_GENERATION_FAILED_RE.search(output))
+
+
+def _metadata_fallback_pythonpath(checkout: Path) -> str:
+    """PYTHONPATH used after an editable pyproject metadata failure.
+
+    Prefer ``src:.`` for src-layout projects, otherwise ``.``. This never
+    pretends the package was installed; it only lets pytest import from the
+    checkout directly.
+    """
+
+    src = checkout / "src"
+    try:
+        if src.is_dir() and not src.is_symlink():
+            return "src:."
+    except OSError:
+        pass
+    return "."
 
 
 def _pip_install_command(*requirements_args: str) -> tuple[str, ...]:
@@ -363,8 +394,14 @@ async def _bootstrap_python_dependencies(
         deadline, time.perf_counter() + max(0.001, float(install_timeout_seconds))
     )
     timeout_label = f"{float(install_timeout_seconds):g}s"
+    fallback_pythonpath: str | None = None
     for step in steps:
         last_result: CommandResult | None = None
+        metadata_generation_failed = False
+        is_pyproject_editable_step = (
+            plan.project_file == "pyproject.toml"
+            and step.label == f"editable install ({plan.project_file})"
+        )
         for command in step.commands:
             remaining = bootstrap_deadline - time.perf_counter()
             if remaining <= 0:
@@ -388,8 +425,25 @@ async def _bootstrap_python_dependencies(
             if result.returncode == 0:
                 last_result = None
                 break
+            if is_pyproject_editable_step and _has_metadata_generation_failure(result):
+                metadata_generation_failed = True
             last_result = result
         else:
+            if is_pyproject_editable_step and metadata_generation_failed:
+                fallback_pythonpath = _metadata_fallback_pythonpath(Path(checkout))
+                detail = (
+                    _failure_detail(last_result, max_bytes=600)
+                    if last_result is not None
+                    else "no output"
+                )
+                warning = (
+                    "WARNING: editable install of pyproject.toml failed with "
+                    "metadata-generation-failed; continuing without editable install "
+                    f"and using PYTHONPATH={fallback_pythonpath} for pytest. "
+                    f"Scrubbed pip detail: {detail}"
+                )
+                buffers.stderr.append(f"=== dependency-install warning ===\n{scrub_text(warning)}")
+                continue
             detail = (
                 _failure_detail(last_result, max_bytes=400)
                 if last_result is not None
@@ -401,6 +455,12 @@ async def _bootstrap_python_dependencies(
                 buffers,
                 f"dependency installation failed ({step.label} exited {returncode}): {detail}",
             )
+    if fallback_pythonpath is not None:
+        return _BootstrapOutcome(
+            proceed=True,
+            installed=False,
+            fallback_pythonpath=fallback_pythonpath,
+        )
     return _BootstrapOutcome(proceed=True, installed=True)
 
 
@@ -584,6 +644,7 @@ _PYTEST_RUNNER_MISSING_RE = re.compile(
     r"\bno module named ['\"]?(?:pytest|_pytest|pluggy)\b",
     re.IGNORECASE,
 )
+_MODULE_NOT_FOUND_RE = re.compile(r"\bModuleNotFoundError\b")
 _RUNNER_COMMAND_MISSING_RE = re.compile(
     r"\b(?:python3?(?:\.\d+)?|pytest|node|npm|npx|go)\b"
     r"[^\n]{0,60}\b(?:command not found|not found|no such file or directory)\b",
@@ -623,6 +684,11 @@ def _red_environment_error(result: CommandResult, language: str) -> str | None:
         if result.returncode == 3:
             return f"pytest internal error (exit code 3): {detail}"
         if result.returncode == 4:
+            if _MODULE_NOT_FOUND_RE.search(output):
+                return (
+                    "pytest could not import a required module "
+                    f"(ModuleNotFoundError, exit code 4): {detail}"
+                )
             return f"pytest usage error (exit code 4): {detail}"
         if result.returncode == 5:
             return f"pytest collected no tests (exit code 5): {detail}"
@@ -988,8 +1054,9 @@ class HardenedDockerSandbox:
             command: Sequence[str],
             *,
             timeout: float,  # noqa: ASYNC109
+            env: dict[str, str] | None = None,
         ) -> CommandResult:
-            args = self._exec_args(container_name, command)
+            args = self._exec_args(container_name, command, env=env)
             return await self._executor(args, timeout=timeout)
 
         bootstrap = await _bootstrap_python_dependencies(
@@ -1004,7 +1071,10 @@ class HardenedDockerSandbox:
         )
         if not bootstrap.proceed:
             return
-        if bootstrap.installed:
+        fallback_env = (
+            {"PYTHONPATH": bootstrap.fallback_pythonpath} if bootstrap.fallback_pythonpath else None
+        )
+        if bootstrap.installed or bootstrap.fallback_pythonpath:
             probe_remaining = deadline - time.perf_counter()
             if probe_remaining <= 0:
                 probe_result = CommandResult(returncode=1, stderr="pytest --version timed out")
@@ -1014,6 +1084,7 @@ class HardenedDockerSandbox:
                         probe_result = await run_bootstrap_command(
                             ["python3", "-m", "pytest", "--version"],
                             timeout=probe_remaining,
+                            env=fallback_env,
                         )
                 except TimeoutError:
                     probe_result = CommandResult(returncode=1, stderr="pytest --version timed out")
@@ -1027,7 +1098,10 @@ class HardenedDockerSandbox:
                 )
                 return
 
-        red_result = await run_command(build_regression_command(request, test_path))
+        red_result = await run_command(
+            build_regression_command(request, test_path),
+            env=fallback_env,
+        )
         _record_stage(buffers, "red", red_result)
         environment_error = _red_environment_error(red_result, language)
         if environment_error is not None:
@@ -1063,7 +1137,10 @@ class HardenedDockerSandbox:
             )
             return
 
-        green_result = await run_command(build_regression_command(request, test_path))
+        green_result = await run_command(
+            build_regression_command(request, test_path),
+            env=fallback_env,
+        )
         _record_stage(buffers, "green", green_result)
         state.green_after_pass = green_result.returncode == 0
         if not state.green_after_pass:
@@ -1075,7 +1152,10 @@ class HardenedDockerSandbox:
             return
 
         # ---- Existing tests must still PASS --------------------------------
-        existing_result = await run_command(build_existing_command(request, test_path))
+        existing_result = await run_command(
+            build_existing_command(request, test_path),
+            env=fallback_env,
+        )
         _record_stage(buffers, "existing", existing_result)
         state.existing_tests_pass = _existing_passed(existing_result.returncode, language)
         if not state.existing_tests_pass:
@@ -1270,7 +1350,11 @@ class DaytonaSandbox:
         *,
         cwd: str,
         timeout: int,  # noqa: ASYNC109
+        env: dict[str, str] | None = None,
     ) -> CommandResult:
+        if env:
+            prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in sorted(env.items()))
+            command = f"{prefix} {command}"
         response = await _maybe_await(sandbox.process.exec(command, cwd=cwd, timeout=timeout))
         exit_code = getattr(response, "exit_code", None)
         if exit_code is None:
@@ -1467,18 +1551,25 @@ class DaytonaSandbox:
         )
         if not bootstrap.proceed:
             return
+        fallback_env = (
+            {"PYTHONPATH": bootstrap.fallback_pythonpath} if bootstrap.fallback_pythonpath else None
+        )
 
         # Verify the Python test runner is available before trusting any red outcome.
         # A missing pytest must fail as an environment error, never as a reproduced bug.
         if language == "python":
             probe_command = shlex.join(["python3", "-m", "pytest", "--version"])
             probe_result = await self._execute_sandbox_command(
-                sandbox, probe_command, cwd=workspace_dir, timeout=exec_timeout
+                sandbox,
+                probe_command,
+                cwd=workspace_dir,
+                timeout=exec_timeout,
+                env=fallback_env,
             )
             _record_stage(buffers, "red-setup", probe_result)
             if probe_result.returncode != 0:
                 detail = _failure_detail(probe_result, max_bytes=400)
-                if bootstrap.installed:
+                if bootstrap.installed or bootstrap.fallback_pythonpath:
                     environment_error = _pytest_unavailable_after_install_error(probe_result)
                 else:
                     environment_error = (
@@ -1496,7 +1587,11 @@ class DaytonaSandbox:
         # ---- Red: unpatched workspace + regression test must FAIL ----------
         red_command = shlex.join(build_regression_command(request, test_path))
         red_result = await self._execute_sandbox_command(
-            sandbox, red_command, cwd=workspace_dir, timeout=exec_timeout
+            sandbox,
+            red_command,
+            cwd=workspace_dir,
+            timeout=exec_timeout,
+            env=fallback_env,
         )
         _record_stage(buffers, "red", red_result)
         environment_error = _red_environment_error(red_result, language)
@@ -1547,7 +1642,11 @@ class DaytonaSandbox:
         )
 
         green_result = await self._execute_sandbox_command(
-            sandbox, red_command, cwd=workspace_dir, timeout=exec_timeout
+            sandbox,
+            red_command,
+            cwd=workspace_dir,
+            timeout=exec_timeout,
+            env=fallback_env,
         )
         _record_stage(buffers, "green", green_result)
         state.green_after_pass = green_result.returncode == 0
@@ -1557,7 +1656,11 @@ class DaytonaSandbox:
         # ---- Existing tests must still PASS --------------------------------
         existing_command = shlex.join(build_existing_command(request, test_path))
         existing_result = await self._execute_sandbox_command(
-            sandbox, existing_command, cwd=workspace_dir, timeout=exec_timeout
+            sandbox,
+            existing_command,
+            cwd=workspace_dir,
+            timeout=exec_timeout,
+            env=fallback_env,
         )
         _record_stage(buffers, "existing", existing_result)
         state.existing_tests_pass = _existing_passed(existing_result.returncode, language)

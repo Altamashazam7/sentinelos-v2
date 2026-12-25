@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.security import is_sensitive_key, scrub_text
 from app.services.repository import (
+    SYMBOL_SNIPPET_MAX_CHARS,
     CommitInfo,
     GitCommandError,
     find_related_files,
@@ -794,7 +795,7 @@ def build_evidence_bundle(
                 kind=item.kind,
                 file=item.file,
                 line=item.line,
-                snippet=truncate_text(scrub_text(item.snippet), 240),
+                snippet=truncate_text(scrub_text(item.snippet), SYMBOL_SNIPPET_MAX_CHARS),
             )
             for item in raw_symbols
         ]
