@@ -27,6 +27,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/backend/.venv/bin:${PATH}" \
     PYTHONPATH="/app/backend"
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --system --gid 10001 sentinelos \
     && useradd --system --uid 10001 --gid sentinelos --create-home --home-dir /home/sentinelos sentinelos
 
