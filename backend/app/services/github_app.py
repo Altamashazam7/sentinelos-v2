@@ -184,6 +184,7 @@ class GitHubAppClient:
         self._injected_client = http_client
         self._http: httpx.AsyncClient | None = http_client
         self._token_cache: dict[tuple[Any, ...], tuple[str, float]] = {}
+        self._installation_id_cache: dict[str, int] = {}
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -245,6 +246,32 @@ class GitHubAppClient:
             raise GitHubUnavailableError("GitHub API returned an unexpected response")
         return data
 
+    async def resolve_repository_installation_id(self, repo_full_name: str) -> int:
+        """Resolve the GitHub App installation id for a repository using the App JWT."""
+
+        full_name = _validate_repo_full_name(repo_full_name)
+        cache_key = full_name.lower()
+        cached = self._installation_id_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        app_jwt = build_github_app_jwt(
+            self.settings.github_app_id,
+            self.settings.github_app_private_key.get_secret_value(),
+        )
+        url = f"{self.api_base_url}/repos/{full_name}/installation"
+        data = await self._request_json("GET", url, token=app_jwt, expected_statuses=(200,))
+        raw_installation_id = data.get("id")
+        if (
+            isinstance(raw_installation_id, bool)
+            or not isinstance(raw_installation_id, int)
+            or raw_installation_id <= 0
+        ):
+            raise GitHubUnavailableError(
+                "GitHub App installation lookup returned an incomplete response"
+            )
+        self._installation_id_cache[cache_key] = raw_installation_id
+        return raw_installation_id
+
     async def _app_token_for(
         self,
         installation_id: int | None,
@@ -259,11 +286,21 @@ class GitHubAppClient:
         private_key = self.settings.github_app_private_key.get_secret_value().strip()
         if app_id and private_key:
             if installation_id is None:
-                if local is not None:
+                if repository_full_name:
+                    try:
+                        installation_id = await self.resolve_repository_installation_id(
+                            repository_full_name
+                        )
+                    except GitHubUnavailableError:
+                        if local is not None:
+                            return local
+                        raise
+                elif local is not None:
                     return local
-                raise GitHubUnavailableError(
-                    "GitHub App is UNAVAILABLE: repository has no github_installation_id"
-                )
+                else:
+                    raise GitHubUnavailableError(
+                        "GitHub App is UNAVAILABLE: missing installation_id"
+                    )
             return await self._installation_token(
                 installation_id,
                 permissions=permissions,
@@ -316,7 +353,7 @@ class GitHubAppClient:
             json_body=body,
             expected_statuses=(200, 201),
         )
-        access_token = data.get("access_token")
+        access_token = data.get("token") or data.get("access_token")
         if not isinstance(access_token, str) or not access_token.strip():
             raise GitHubUnavailableError(
                 "GitHub App is UNAVAILABLE: installation token response was incomplete"
@@ -410,6 +447,8 @@ class GitHubAppClient:
             failed_job_ids.append(job_id)
             if len(failed_job_ids) >= max_failed_jobs:
                 break
+        if not failed_job_ids:
+            raise GitHubUnavailableError("no failed jobs")
 
         parts: list[str] = []
         for job_id in failed_job_ids:
@@ -421,6 +460,8 @@ class GitHubAppClient:
             )
             if logs.strip():
                 parts.append(logs)
+        if not parts:
+            raise GitHubUnavailableError("failed job logs were empty")
         return "\n\n".join(parts)
 
     async def _fetch_job_log_tail(

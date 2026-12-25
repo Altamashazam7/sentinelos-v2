@@ -117,6 +117,9 @@ def _app_settings() -> Any:
 
 async def _seed_actions_incident(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    repository_installation_id: int | None = 77,
+    payload_installation_id: int | None = 77,
 ) -> tuple[UUID, UUID]:
     async with session_factory() as session:
         org = Organization(name="Acme", plan="team")
@@ -128,10 +131,24 @@ async def _seed_actions_incident(
             default_branch="main",
             language="python",
             test_command="pytest -q",
-            github_installation_id=77,
+            github_installation_id=repository_installation_id,
         )
         session.add(repo)
         await session.flush()
+        raw_payload: dict[str, Any] = {
+            "error_message": (
+                "GitHub Actions workflow 'CI' concluded failure on branch 'main' (run 4242)"
+            ),
+            "webhook": {
+                "provider": "github",
+                "event": "workflow_run",
+                "run_id": "4242",
+            },
+            "workflow_run": {"id": 4242, "conclusion": "failure"},
+            "repository": {"full_name": "acme/payments"},
+        }
+        if payload_installation_id is not None:
+            raw_payload["installation"] = {"id": payload_installation_id}
         incident = Incident(
             org_id=org.id,
             repo_id=repo.id,
@@ -139,19 +156,7 @@ async def _seed_actions_incident(
             external_id="4242",
             title="CI failure: CI on main",
             status=IncidentStatus.QUEUED.value,
-            raw_payload_scrubbed={
-                "error_message": (
-                    "GitHub Actions workflow 'CI' concluded failure on branch 'main' (run 4242)"
-                ),
-                "webhook": {
-                    "provider": "github",
-                    "event": "workflow_run",
-                    "run_id": "4242",
-                },
-                "workflow_run": {"id": 4242, "conclusion": "failure"},
-                "repository": {"full_name": "acme/payments"},
-                "installation": {"id": 77},
-            },
+            raw_payload_scrubbed=raw_payload,
         )
         session.add(incident)
         await session.commit()
@@ -193,6 +198,15 @@ def _github_logs_handler(
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         path = request.url.path
+        if path == "/repos/acme/payments/installation":
+            auth = request.headers["authorization"]
+            assert auth.startswith("Bearer ")
+            app_jwt = auth.removeprefix("Bearer ")
+            assert app_jwt != INSTALL_TOKEN
+            assert app_jwt.count(".") == 2
+            if fail_mode == "installation_404":
+                return httpx.Response(404, text="installation not found")
+            return httpx.Response(200, json={"id": 77})
         if path.endswith("/access_tokens"):
             assert request.headers["authorization"].startswith("Bearer ")
             body = json.loads(request.content)
@@ -202,7 +216,6 @@ def _github_logs_handler(
                 201,
                 json={
                     "token": INSTALL_TOKEN,
-                    "access_token": INSTALL_TOKEN,
                     "expires_at": "2099-01-01T00:00:00Z",
                 },
             )
@@ -214,6 +227,12 @@ def _github_logs_handler(
                 return httpx.Response(403, text="forbidden")
             if fail_mode == "jobs_timeout":
                 raise httpx.ReadTimeout("timed out", request=request)
+            if fail_mode == "no_failed_jobs":
+                jobs = [
+                    {"id": 9002, "conclusion": "success"},
+                    {"id": 9004, "conclusion": "cancelled"},
+                ]
+                return httpx.Response(200, json={"jobs": jobs})
             jobs = [
                 {"id": 9001, "conclusion": "failure"},
                 {"id": 9002, "conclusion": "success"},
@@ -281,7 +300,10 @@ async def test_fetch_failed_workflow_run_logs_scrubs_tail_and_never_leaks_auth_o
             assert "authorization" not in request.headers
 
 
-@pytest.mark.parametrize("fail_mode", ["jobs_404", "jobs_403", "jobs_timeout", "log_404"])
+@pytest.mark.parametrize(
+    "fail_mode",
+    ["jobs_404", "jobs_403", "jobs_timeout", "log_404", "no_failed_jobs"],
+)
 async def test_fetch_failed_workflow_run_logs_raises_clean_unavailable_on_failures(
     fail_mode: str,
 ) -> None:
@@ -297,6 +319,50 @@ async def test_fetch_failed_workflow_run_logs_raises_clean_unavailable_on_failur
                 run_id=4242,
                 installation_id=77,
             )
+
+
+async def test_github_log_target_parses_numeric_external_id_and_missing_installation() -> None:
+    incident = Incident(
+        org_id=UUID(int=1),
+        source="github_actions",
+        external_id="51696936163",
+        title="CI failure",
+        raw_payload_scrubbed={"repository": {"full_name": "Altamashazam7/sentinelos-canary"}},
+    )
+    repository = Repository(
+        org_id=UUID(int=1),
+        full_name="Altamashazam7/sentinelos-canary",
+        github_installation_id=None,
+    )
+
+    target, error = orchestrator._github_log_target(incident, repository)
+
+    assert error is None
+    assert target == ("Altamashazam7/sentinelos-canary", 51696936163, None)
+
+
+async def test_fetch_failed_workflow_run_logs_resolves_installation_id_from_repo() -> None:
+    seen: list[httpx.Request] = []
+    settings = _app_settings()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_github_logs_handler(seen))) as http:
+        client = GitHubAppClient(settings=settings, http_client=http)
+        logs = await client.fetch_failed_workflow_run_logs(
+            repo_full_name="acme/payments",
+            run_id=4242,
+            installation_id=None,
+            max_log_chars=450,
+        )
+
+    assert "AssertionError: total() returned float instead of Decimal" in logs
+    paths = [request.url.path for request in seen]
+    assert paths.count("/repos/acme/payments/installation") == 1
+    assert paths.count("/app/installations/77/access_tokens") == 1
+    assert paths.count("/repos/acme/payments/actions/runs/4242/jobs") == 1
+    # Installation lookup used the App JWT, then the token exchange used the
+    # resolved installation id from the repository endpoint.
+    lookup = next(req for req in seen if req.url.path == "/repos/acme/payments/installation")
+    assert lookup.headers["authorization"].startswith("Bearer ")
+    assert INSTALL_TOKEN not in lookup.headers["authorization"]
 
 
 async def test_orchestrator_ingest_fetches_scrubs_and_persists_github_job_logs(
@@ -345,9 +411,64 @@ async def test_orchestrator_ingest_fetches_scrubs_and_persists_github_job_logs(
     )
     assert (ingest_result.payload_json or {}).get("github_actions_logs_fetched") is True
     assert (ingest_result.payload_json or {}).get("failing_tests", 0) >= 1
+    assert "github_actions_logs_error" not in (ingest_result.payload_json or {})
 
 
-@pytest.mark.parametrize("fail_mode", ["jobs_404", "jobs_403", "jobs_timeout", "log_404"])
+async def test_orchestrator_ingest_resolves_missing_installation_id_and_reports_success(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    org_id, incident_id = await _seed_actions_incident(
+        session_factory,
+        repository_installation_id=None,
+        payload_installation_id=None,
+    )
+    del org_id
+    settings = _app_settings()
+    seen: list[httpx.Request] = []
+    router = _FakeRouter([_hypothesis(confidence=0.2)])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_github_logs_handler(seen))) as http:
+        client = GitHubAppClient(settings=settings, http_client=http)
+        result = await run_incident(
+            incident_id,
+            checkout=None,
+            router=router,  # type: ignore[arg-type]
+            github_client=client,
+            session_factory=session_factory,
+            settings=settings,
+        )
+
+    assert result.status is IncidentStatus.TRIAGED
+    assert len(router.prompts) == 1
+    assert "AssertionError: total() returned float instead of Decimal" in router.prompts[0]
+    paths = [request.url.path for request in seen]
+    assert paths.count("/repos/acme/payments/installation") == 1
+    assert paths.count("/app/installations/77/access_tokens") == 1
+
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert "AssertionError: total() returned float instead of Decimal" in str(
+        (incident.raw_payload_scrubbed or {}).get("logs") or ""
+    )
+    timeline = await _fetch_timeline(session_factory, incident_id)
+    ingest_result = next(
+        event
+        for event in timeline
+        if event.stage == "ingest" and event.event_type == "stage_result"
+    )
+    assert (ingest_result.payload_json or {}).get("github_actions_logs_fetched") is True
+    assert "github_actions_logs_error" not in (ingest_result.payload_json or {})
+
+
+EXPECTED_LOG_ERRORS = {
+    "jobs_404": "HTTP 404",
+    "jobs_403": "HTTP 403",
+    "jobs_timeout": "ReadTimeout",
+    "log_404": "HTTP 404",
+    "no_failed_jobs": "no failed jobs",
+}
+
+
+@pytest.mark.parametrize("fail_mode", list(EXPECTED_LOG_ERRORS))
 async def test_orchestrator_ingest_falls_back_softly_when_github_logs_fail(
     session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -401,7 +522,52 @@ async def test_orchestrator_ingest_falls_back_softly_when_github_logs_fail(
         for event in timeline
         if event.stage == "ingest" and event.event_type == "stage_result"
     )
-    assert (ingest_result.payload_json or {}).get("github_actions_logs_fetched") is False
+    ingest_payload = ingest_result.payload_json or {}
+    assert ingest_payload.get("github_actions_logs_fetched") is False
+    error = str(ingest_payload.get("github_actions_logs_error") or "")
+    assert EXPECTED_LOG_ERRORS[fail_mode] in error
+    assert INSTALL_TOKEN not in json.dumps(ingest_payload)
+    assert FAKE_SECRET not in json.dumps(ingest_payload)
+    assert FAKE_EMAIL not in json.dumps(ingest_payload)
+
+
+async def test_orchestrator_surfaces_installation_lookup_failure_in_timeline(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    org_id, incident_id = await _seed_actions_incident(
+        session_factory,
+        repository_installation_id=None,
+        payload_installation_id=None,
+    )
+    del org_id
+    settings = _app_settings()
+    seen: list[httpx.Request] = []
+    router = _FakeRouter([_hypothesis(confidence=0.2)])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_github_logs_handler(seen, fail_mode="installation_404"))
+    ) as http:
+        client = GitHubAppClient(settings=settings, http_client=http)
+        result = await run_incident(
+            incident_id,
+            checkout=None,
+            router=router,  # type: ignore[arg-type]
+            github_client=client,
+            session_factory=session_factory,
+            settings=settings,
+        )
+
+    assert result.status is IncidentStatus.TRIAGED
+    timeline = await _fetch_timeline(session_factory, incident_id)
+    ingest_result = next(
+        event
+        for event in timeline
+        if event.stage == "ingest" and event.event_type == "stage_result"
+    )
+    ingest_payload = ingest_result.payload_json or {}
+    assert ingest_payload.get("github_actions_logs_fetched") is False
+    assert "HTTP 404" in str(ingest_payload.get("github_actions_logs_error") or "")
+    assert INSTALL_TOKEN not in json.dumps(ingest_payload)
 
 
 async def test_orchestrator_skips_log_fetch_when_github_credentials_absent(
@@ -437,3 +603,15 @@ async def test_orchestrator_skips_log_fetch_when_github_credentials_absent(
     assert result.status is IncidentStatus.TRIAGED
     incident = await _fetch_incident(session_factory, incident_id)
     assert "logs" not in (incident.raw_payload_scrubbed or {})
+    timeline = await _fetch_timeline(session_factory, incident_id)
+    ingest_result = next(
+        event
+        for event in timeline
+        if event.stage == "ingest" and event.event_type == "stage_result"
+    )
+    ingest_payload = ingest_result.payload_json or {}
+    assert ingest_payload.get("github_actions_logs_fetched") is False
+    assert (
+        ingest_payload.get("github_actions_logs_error")
+        == "GitHub App credentials are not configured"
+    )

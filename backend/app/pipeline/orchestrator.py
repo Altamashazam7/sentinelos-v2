@@ -255,11 +255,11 @@ def _payload_mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 def _github_log_target(
     incident: Incident, repository: Repository | None
-) -> tuple[str, int, int | None] | None:
-    """Resolve (repo_full_name, run_id, installation_id) for a GitHub Actions failure."""
+) -> tuple[tuple[str, int, int | None] | None, str | None]:
+    """Resolve (repo_full_name, run_id, installation_id) for GitHub Actions logs."""
 
     if incident.source != IncidentSource.GITHUB_ACTIONS.value:
-        return None
+        return None, "not a GitHub Actions incident"
     payload = (
         incident.raw_payload_scrubbed if isinstance(incident.raw_payload_scrubbed, Mapping) else {}
     )
@@ -268,6 +268,7 @@ def _github_log_target(
         payload.get("run_id"),
         _payload_mapping(payload, "webhook").get("run_id"),
         _payload_mapping(payload, "workflow_run").get("id"),
+        incident.external_id,
     )
     for candidate in candidates:
         if isinstance(candidate, bool):
@@ -281,7 +282,7 @@ def _github_log_target(
                 run_id = parsed
                 break
     if run_id is None:
-        return None
+        return None, "missing run_id"
 
     full_name: str | None = repository.full_name if repository is not None else None
     if not isinstance(full_name, str) or not full_name.strip():
@@ -290,7 +291,7 @@ def _github_log_target(
         candidate_name = nested if isinstance(nested, str) else fallback
         full_name = candidate_name if isinstance(candidate_name, str) else None
     if not isinstance(full_name, str) or not full_name.strip():
-        return None
+        return None, "missing repository full_name"
 
     installation_id: int | None = (
         repository.github_installation_id if repository is not None else None
@@ -299,7 +300,7 @@ def _github_log_target(
         raw_installation = _payload_mapping(payload, "installation").get("id")
         if isinstance(raw_installation, int) and not isinstance(raw_installation, bool):
             installation_id = raw_installation
-    return full_name.strip(), run_id, installation_id
+    return (full_name.strip(), run_id, installation_id), None
 
 
 def _github_logs_configured(settings: Settings) -> bool:
@@ -312,28 +313,47 @@ def _github_logs_configured(settings: Settings) -> bool:
     )
 
 
+def _github_log_error_reason(exc: Exception) -> str:
+    """Scrub and bound a GitHub log-fetch failure for timeline/warning surfaces."""
+
+    message = scrub_text(str(exc)).strip()
+    if not message:
+        message = type(exc).__name__
+    return message[:500]
+
+
 async def _fetch_github_actions_logs(
     incident: Incident,
     repository: Repository | None,
     *,
     settings: Settings,
     github_client: GitHubAppClient | None,
-) -> str:
-    """Best-effort fetch of failed job logs; failures never crash ingestion."""
+) -> tuple[str, str | None]:
+    """Best-effort fetch of failed job logs; failures never crash ingestion.
 
-    target = _github_log_target(incident, repository)
-    if target is None or not _github_logs_configured(settings):
-        return ""
+    Returns ``(logs, error)`` where ``error`` is a scrubbed, safe-to-persist reason
+    whenever logs could not be fetched.
+    """
+
+    target, target_error = _github_log_target(incident, repository)
+    if target is None:
+        return "", target_error
+    if not _github_logs_configured(settings):
+        return "", "GitHub App credentials are not configured"
     full_name, run_id, installation_id = target
     client = github_client if github_client is not None else GitHubAppClient(settings)
     owns_client = github_client is None
     try:
-        return await client.fetch_failed_workflow_run_logs(
+        logs = await client.fetch_failed_workflow_run_logs(
             repo_full_name=full_name,
             run_id=run_id,
             installation_id=installation_id,
         )
+        if not logs.strip():
+            return "", "failed job logs were empty"
+        return logs, None
     except Exception as exc:
+        reason = _github_log_error_reason(exc)
         log_event(
             "github_actions_log_fetch_failed",
             level=logging.WARNING,
@@ -341,9 +361,9 @@ async def _fetch_github_actions_logs(
             repo_full_name=scrub_text(full_name)[:200],
             run_id=run_id,
             error_type=type(exc).__name__,
-            reason=scrub_text(str(exc))[:500],
+            reason=reason,
         )
-        return ""
+        return "", reason
     finally:
         if owns_client:
             await client.aclose()
@@ -504,7 +524,7 @@ async def _run_pipeline(
             event_type=TimelineEventType.STAGE_START,
             message="Ingest started: building scrubbed evidence bundle",
         )
-        fetched_github_logs = await _fetch_github_actions_logs(
+        fetched_github_logs, github_logs_error = await _fetch_github_actions_logs(
             incident,
             repository,
             settings=settings,
@@ -524,6 +544,19 @@ async def _run_pipeline(
             checkout=checkout_path,
             repository_root=effective_root,
         )
+        ingest_payload: dict[str, Any] = {
+            "estimated_tokens": evidence.estimated_tokens,
+            "truncated": evidence.truncated,
+            "stack_frames": len(evidence.stack_frames),
+            "failing_tests": len(evidence.failing_tests),
+            "related_files": len(evidence.related_files),
+            "recent_commits": len(evidence.recent_commits),
+            "github_actions_logs_fetched": bool(fetched_github_logs),
+        }
+        if not fetched_github_logs:
+            ingest_payload["github_actions_logs_error"] = scrub_text(
+                github_logs_error or "unknown error"
+            )[:500]
         await _transition(
             session,
             incident,
@@ -531,15 +564,7 @@ async def _run_pipeline(
             stage="ingest",
             event_type=TimelineEventType.STAGE_RESULT,
             message="Ingest completed: evidence bundle built",
-            payload={
-                "estimated_tokens": evidence.estimated_tokens,
-                "truncated": evidence.truncated,
-                "stack_frames": len(evidence.stack_frames),
-                "failing_tests": len(evidence.failing_tests),
-                "related_files": len(evidence.related_files),
-                "recent_commits": len(evidence.recent_commits),
-                "github_actions_logs_fetched": bool(fetched_github_logs),
-            },
+            payload=ingest_payload,
         )
 
         # ---------------------------------------------------------------
