@@ -16,9 +16,10 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /uvx /bin/
 
 WORKDIR /app/backend
 
-# Install pinned production dependencies first for Docker layer caching.
+# Install pinned production dependencies (including the Daytona cloud sandbox
+# SDK extra) first for Docker layer caching.
 COPY backend/pyproject.toml backend/uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --extra daytona --no-install-project
 
 FROM python:3.12-slim AS runtime
 
