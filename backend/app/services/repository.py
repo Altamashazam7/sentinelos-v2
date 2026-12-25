@@ -15,13 +15,21 @@ Safety properties enforced by this module:
   ``git clone --depth=20 --filter=blob:none`` into a per-clone temp directory
   (``tempfile.mkdtemp(prefix="sentinelos-")``) and always removes it in
   ``finally:``, including when cloning or the body raises.
-* Access tokens are embedded only for HTTP(S) clone URLs and are scrubbed from
-  every error message and subprocess output before they can be logged or raised.
+* ``ephemeral_apply_checkout`` is the explicit approval-delivery exception for
+  API containers without the worker's local checkout. It uses the same shallow
+  clone limits into ``tempfile.TemporaryDirectory(prefix="sentinelos-apply-")``
+  and always removes it in ``finally:``.
+* Access tokens are scrubbed from every clone/push error message and subprocess
+  output before they can be logged or raised. ``ephemeral_apply_checkout``
+  supplies HTTP auth only through a per-command ``GIT_CONFIG_*`` extraHeader,
+  never embedded in remote URLs or written to ``.git/config``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import os
 import re
 import shutil
@@ -29,7 +37,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -416,6 +424,7 @@ def _run_git(
     cwd: Path | None = None,
     timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
     secrets: Sequence[str] = (),
+    extra_env: Mapping[str, str] | None = None,
 ) -> GitCommandResult:
     """Run one read-only Git command with scoped ``safe.directory``.
 
@@ -438,11 +447,14 @@ def _run_git(
     ]
     display_command = _format_command(argv, secrets)
     run_cwd = cwd if cwd is not None else checkout_resolved
+    env = _git_env()
+    if extra_env:
+        env.update(extra_env)
     try:
         completed = subprocess.run(  # noqa: S603
             argv,
             cwd=str(run_cwd),
-            env=_git_env(),
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
@@ -888,3 +900,155 @@ async def shallow_clone(
         yield clone_dir
     finally:
         await asyncio.to_thread(_remove_tree, clone_dir)
+
+
+@asynccontextmanager
+async def ephemeral_apply_checkout(
+    repo_url: str,
+    *,
+    token: str,
+    ref: str | None = None,
+    commit: str | None = None,
+    timeout_seconds: float = DEFAULT_CLONE_TIMEOUT_SECONDS,
+) -> AsyncIterator[Path]:
+    """Create a fresh short-lived shallow clone on demand for approval delivery.
+
+    Used by the API-level ``apply-fix`` approval gate when the API container has
+    no local checkout (the worker's clone lives on a separate filesystem). The
+    installation token is supplied through a per-command ``GIT_CONFIG_*`` HTTP
+    extraHeader environment variable, never embedded in the remote URL or
+    written to ``.git/config``. The ``tempfile.TemporaryDirectory`` checkout is
+    unconditionally removed in ``finally`` even when cloning or the caller's
+    body raises.
+    """
+
+    url = (repo_url or "").strip()
+    if not url or any(ch.isspace() for ch in url) or url.startswith("-"):
+        raise RepositoryError("repo_url must be a non-empty URL/path without whitespace")
+    if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be > 0")
+    clean_token = token.strip() if isinstance(token, str) else ""
+    if not clean_token:
+        raise RepositoryError("clone token is required")
+    clean_ref = validate_git_ref(ref) if ref is not None else None
+    clean_commit: str | None = None
+    if commit is not None:
+        candidate_commit = str(commit).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40,64}", candidate_commit):
+            raise RepositoryError("commit must be a full hexadecimal commit SHA")
+        clean_commit = candidate_commit
+    parsed_url = urlsplit(url)
+    if parsed_url.scheme.lower() in {"http", "https"} and "@" in parsed_url.netloc:
+        raise RepositoryError("repo_url must not contain embedded credentials")
+    secrets: list[str] = list(_secret_variants(clean_token))
+    display_url = _sanitize_url(url, secrets)
+    extra_env: dict[str, str] | None = None
+    if parsed_url.scheme.lower() in {"http", "https"}:
+        if not parsed_url.netloc:
+            raise RepositoryError("repo_url is missing a host")
+        encoded = base64.b64encode(f"x-access-token:{clean_token}".encode()).decode("ascii")
+        header = f"Authorization: Basic {encoded}"
+        base_url = f"{parsed_url.scheme}://{parsed_url.netloc}/"
+        extra_env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{base_url}.extraheader",
+            "GIT_CONFIG_VALUE_0": header,
+        }
+        secrets.extend([encoded, header])
+
+    def git_failure(operation: str, exc: GitCommandError) -> ShallowCloneError:
+        stderr = _sanitize_git_text(exc.stderr, secrets)
+        stdout = _sanitize_git_text(exc.stdout, secrets)
+        detail = stderr.strip() or stdout.strip()
+        message = f"git {operation} failed (exit {exc.returncode}) for {display_url}"
+        if detail:
+            message += f": {detail[:MAX_GIT_ERROR_CHARS]}"
+        return ShallowCloneError(
+            message,
+            repo_url=display_url,
+            returncode=exc.returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    tmp_dir = tempfile.TemporaryDirectory(prefix="sentinelos-apply-")
+    checkout_dir = Path(tmp_dir.name).resolve()  # noqa: ASYNC240
+    try:
+        args = [
+            "clone",
+            "--depth=20",
+            "--filter=blob:none",
+            "--no-tags",
+            "--single-branch",
+        ]
+        if clean_ref is not None:
+            args.append(f"--branch={clean_ref}")
+        args.extend(["--", url, str(checkout_dir)])
+        try:
+            await asyncio.to_thread(
+                _run_git,
+                args,
+                checkout_resolved=checkout_dir,
+                cwd=checkout_dir.parent,
+                timeout=float(timeout_seconds),
+                secrets=secrets,
+                extra_env=extra_env,
+            )
+        except GitCommandError as exc:
+            raise git_failure("clone", exc) from exc
+        except RepositoryError as exc:
+            detail = _sanitize_git_text(str(exc), secrets)
+            raise ShallowCloneError(
+                f"git clone could not be started for {display_url}: {detail}",
+                repo_url=display_url,
+                stderr=detail,
+            ) from exc
+        if not await asyncio.to_thread((checkout_dir / ".git").exists):
+            raise ShallowCloneError(
+                f"git clone did not produce a git checkout for {display_url}",
+                repo_url=display_url,
+            )
+        if clean_commit is not None:
+            try:
+                present = await asyncio.to_thread(
+                    _run_git,
+                    ["cat-file", "-e", f"{clean_commit}^{{commit}}"],
+                    checkout_resolved=checkout_dir,
+                    timeout=float(timeout_seconds),
+                    secrets=secrets,
+                )
+                del present
+            except GitCommandError:
+                try:
+                    await asyncio.to_thread(
+                        _run_git,
+                        [
+                            "fetch",
+                            "--depth=20",
+                            "--filter=blob:none",
+                            "origin",
+                            clean_commit,
+                        ],
+                        checkout_resolved=checkout_dir,
+                        timeout=float(timeout_seconds),
+                        secrets=secrets,
+                        extra_env=extra_env,
+                    )
+                except GitCommandError as exc:
+                    raise git_failure("fetch", exc) from exc
+            try:
+                await asyncio.to_thread(
+                    _run_git,
+                    ["checkout", "--detach", clean_commit],
+                    checkout_resolved=checkout_dir,
+                    timeout=float(timeout_seconds),
+                    secrets=secrets,
+                    extra_env=extra_env,
+                )
+            except GitCommandError as exc:
+                raise git_failure("checkout", exc) from exc
+        yield checkout_dir
+    finally:
+        await asyncio.to_thread(_remove_tree, checkout_dir)
+        with contextlib.suppress(Exception):
+            tmp_dir.cleanup()

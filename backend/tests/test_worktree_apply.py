@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import subprocess
+import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +70,7 @@ from app.services.github_app import (
     post_triage_if_needed,
     sync_pull_request_feedback,
 )
+from app.services.repository import GitCommandError, ephemeral_apply_checkout
 from app.services.worktree import (
     WorktreeApplyError,
     WorktreePushError,
@@ -261,6 +264,48 @@ class FakeGitHubClient:
     async def get_installation_token(self, **kwargs: Any) -> str:
         self.token_calls.append(kwargs)
         raise AssertionError("local bare remote should not request an installation token")
+
+
+class FakeEphemeralGitHubClient(FakeGitHubClient):
+    """Fake GitHub client that can provision a clone token on demand."""
+
+    def __init__(
+        self,
+        *,
+        token: str = "ghs_" + "E" * 36,
+        installation_id: int = 4242,
+        token_error: Exception | None = None,
+    ) -> None:
+        super().__init__()
+        self.token = token
+        self.installation_id = installation_id
+        self.token_error = token_error
+        self.resolve_calls: list[str] = []
+
+    async def resolve_repository_installation_id(self, repo_full_name: str) -> int:
+        self.resolve_calls.append(repo_full_name)
+        return self.installation_id
+
+    async def get_installation_token(self, **kwargs: Any) -> str:
+        self.token_calls.append(kwargs)
+        if self.token_error is not None:
+            raise self.token_error
+        return self.token
+
+
+class RecordingSandboxRunner(FakeSandboxRunner):
+    """Captures the baseline checkout used for sandbox re-verification."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.baselines: list[Path] = []
+        self.configs: list[str] = []
+
+    async def run_red_green(self, request: Any) -> SandboxRunResult:
+        baseline = Path(request.checkout)
+        self.baselines.append(baseline)
+        self.configs.append((baseline / ".git" / "config").read_text(encoding="utf-8"))
+        return await super().run_red_green(request)
 
 
 # ===========================================================================
@@ -819,6 +864,302 @@ async def test_sandbox_reverification_failure_blocks_before_push_or_pr(
         branch.startswith("sentinelos/fix-")
         for branch in _git(repo.remote, "branch", "--format=%(refname:short)", env=repo.env).split()
     )
+
+
+# ===========================================================================
+# On-demand ephemeral checkout for apply-fix (API and worker filesystems differ)
+# ===========================================================================
+async def test_apply_fix_without_local_checkout_clones_verifies_opens_pr_and_cleans_up(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    repo = _make_local_repo(tmp_path)
+    apply_tmp = tmp_path / "apply-tmp"
+    apply_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(apply_tmp))
+    _org_id, _repo_id, incident_id, patch_id, diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+    token = "ghs_" + "E" * 36
+    runner = RecordingSandboxRunner()
+    github = FakeEphemeralGitHubClient(token=token, installation_id=4242)
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(tmp_path / "missing-api-checkout")
+    app.state.delivery_remote_url = repo.remote.as_uri()
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incident/apply-fix",
+            json=_apply_payload(patch_id, diff_sha, test_sha),
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["decision"] == "approved"
+    assert body["status"] == "pr_opened"
+    assert body["pr_url"] == "https://github.com/acme/payments/pull/17"
+
+    # Installation id was resolved on demand and reused for clone + PR.
+    assert github.resolve_calls == ["acme/payments"]
+    assert len(github.token_calls) == 1
+    token_call = github.token_calls[0]
+    assert token_call["repo_full_name"] == "acme/payments"
+    assert token_call["installation_id"] == 4242
+    assert token_call["permissions"] == {"contents": "read"}
+    assert len(github.pr_calls) == 1
+    assert github.pr_calls[0]["installation_id"] == 4242
+
+    # The fresh ephemeral clone (not the source checkout) was the sandbox baseline.
+    assert len(runner.baselines) == 1
+    baseline = runner.baselines[0]
+    assert baseline.name.startswith("sentinelos-apply-")
+    assert baseline.parent == apply_tmp.resolve()
+    assert baseline != repo.checkout.resolve()
+    assert token not in runner.configs[0]
+    assert token not in (repo.checkout / ".git" / "config").read_text(encoding="utf-8")
+    # Both the ephemeral checkout and isolated worktree were removed in finally.
+    assert not baseline.exists()
+    assert list(apply_tmp.iterdir()) == []
+
+    # The verified patch + regression test reached the remote fix branch only.
+    assert _git_branch_exists(repo.remote, body["branch"], repo.env)
+    assert _git(repo.remote, "show", f"refs/heads/{body['branch']}:app.py", env=repo.env) == (
+        FIXED_APP
+    )
+    assert (
+        _git(
+            repo.remote,
+            "show",
+            f"refs/heads/{body['branch']}:{REGRESSION_TEST_PATH}",
+            env=repo.env,
+        )
+        == REGRESSION_TEST_CODE
+    )
+    assert _git(repo.remote, "rev-parse", "refs/heads/main", env=repo.env).strip() == (
+        repo.initial_head
+    )
+    assert (repo.checkout / "app.py").read_text(encoding="utf-8") == BASELINE_APP
+    assert _git(repo.checkout, "status", "--porcelain", env=repo.env).strip() == ""
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.PR_OPENED.value
+    approvals = await _fetch_approvals(session_factory, incident_id)
+    assert len(approvals) == 1 and approvals[0].decision == ApprovalDecision.APPROVED.value
+
+
+async def test_apply_fix_without_local_checkout_hash_mismatch_fails_closed_before_clone(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    repo = _make_local_repo(tmp_path)
+    apply_tmp = tmp_path / "apply-tmp"
+    apply_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(apply_tmp))
+    _org_id, _repo_id, incident_id, patch_id, _diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+    runner = RecordingSandboxRunner()
+    github = FakeEphemeralGitHubClient()
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(tmp_path / "missing-api-checkout")
+    app.state.delivery_remote_url = repo.remote.as_uri()
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incident/apply-fix",
+            json=_apply_payload(patch_id, "0" * 64, test_sha),
+        )
+
+    assert response.status_code == 409
+    assert "hash" in response.json()["detail"].lower()
+    # Hash verification happens before any credential lookup, clone, sandbox or PR.
+    assert github.resolve_calls == []
+    assert github.token_calls == []
+    assert github.pr_calls == []
+    assert runner.requests == []
+    assert list(apply_tmp.iterdir()) == []
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.AWAITING_APPROVAL.value
+    assert await _fetch_approvals(session_factory, incident_id) == []
+
+
+async def test_apply_fix_ephemeral_clone_failure_never_leaks_token(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    apply_tmp = tmp_path / "apply-tmp"
+    apply_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(apply_tmp))
+    _org_id, _repo_id, incident_id, patch_id, diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+    token = "ghs_" + "S" * 36
+    captured: list[dict[str, Any]] = []
+
+    def failing_run_git(
+        args: Any,
+        *,
+        checkout_resolved: Any,
+        cwd: Any = None,
+        timeout: Any = None,
+        secrets: Any = (),
+        extra_env: Any = None,
+    ) -> Any:
+        del checkout_resolved, cwd, timeout, secrets
+        captured.append({"args": list(args), "extra_env": dict(extra_env or {})})
+        header = (extra_env or {}).get("GIT_CONFIG_VALUE_0", "")
+        raise GitCommandError(
+            "git " + " ".join(str(arg) for arg in args),
+            128,
+            stderr=(
+                "fatal: unable to access "
+                f"'https://x-access-token:{token}@github.com/acme/payments.git/': {header}"
+            ),
+        )
+
+    monkeypatch.setattr("app.services.repository._run_git", failing_run_git)
+    runner = RecordingSandboxRunner()
+    github = FakeEphemeralGitHubClient(token=token, installation_id=4242)
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(tmp_path / "missing-api-checkout")
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    with caplog.at_level(logging.DEBUG):
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/incident/apply-fix",
+                json=_apply_payload(patch_id, diff_sha, test_sha),
+            )
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail.startswith("UNAVAILABLE")
+    assert "ephemeral repository checkout failed" in detail
+    assert "[REDACTED" in detail
+    assert len(captured) == 1
+    header = captured[0]["extra_env"]["GIT_CONFIG_VALUE_0"]
+    encoded = header.removeprefix("Authorization: Basic ")
+    assert all(token not in str(arg) for arg in captured[0]["args"])
+    assert "https://github.com/acme/payments.git" in captured[0]["args"]
+    assert token not in response.text
+    assert header not in response.text
+    assert encoded not in response.text
+    assert token not in caplog.text
+    assert header not in caplog.text
+    assert encoded not in caplog.text
+    assert token not in detail
+    # Failed clone cleanup + fail-closed incident state: no PR or sandbox run.
+    assert list(apply_tmp.iterdir()) == []
+    assert github.pr_calls == []
+    assert runner.requests == []
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.AWAITING_APPROVAL.value
+    assert token not in (incident.error_message or "")
+    events = await _fetch_timeline(session_factory, incident_id)
+    assert token not in json.dumps([event.payload_json for event in events])
+    assert await _fetch_approvals(session_factory, incident_id) == []
+
+
+async def test_apply_fix_ephemeral_clone_missing_credentials_fails_closed(
+    tmp_path: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_local_bypass(monkeypatch)
+    apply_tmp = tmp_path / "apply-tmp"
+    apply_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(apply_tmp))
+    _org_id, _repo_id, incident_id, patch_id, diff_sha, test_sha = await _seed_delivery(
+        session_factory
+    )
+    runner = RecordingSandboxRunner()
+    github = FakeEphemeralGitHubClient(
+        token_error=GitHubUnavailableError(
+            "GitHub App is UNAVAILABLE: configure GITHUB_APP_ID/GITHUB_APP_PRIVATE_KEY"
+        )
+    )
+    app = _build_test_app(session_factory)
+    app.state.delivery_checkout = str(tmp_path / "missing-api-checkout")
+    app.state.sandbox_runner = runner
+    app.state.github_client = github
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/incident/apply-fix",
+            json=_apply_payload(patch_id, diff_sha, test_sha),
+        )
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail.startswith("UNAVAILABLE")
+    assert "credentials unavailable" in detail
+    assert github.pr_calls == []
+    assert runner.requests == []
+    assert list(apply_tmp.iterdir()) == []
+    incident = await _fetch_incident(session_factory, incident_id)
+    assert incident.status == IncidentStatus.AWAITING_APPROVAL.value
+    assert await _fetch_approvals(session_factory, incident_id) == []
+
+
+async def test_ephemeral_apply_checkout_cleans_up_on_body_exception_and_base_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _make_local_repo(tmp_path)
+    apply_tmp = tmp_path / "apply-tmp"
+    apply_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(apply_tmp))
+    token = "ghs_" + "C" * 36
+
+    # Advance the remote main branch so the incident base commit is not HEAD.
+    advanced = tmp_path / "advanced"
+    subprocess.run(  # noqa: S603, ASYNC221
+        ["git", "clone", str(repo.remote), str(advanced)],  # noqa: S607
+        cwd=str(tmp_path),
+        env=repo.env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (advanced / "CHANGELOG.md").write_text("later commit\n", encoding="utf-8", newline="\n")
+    _git(advanced, "add", "CHANGELOG.md", env=repo.env)
+    _git(advanced, "commit", "-m", "advance main", env=repo.env)
+    _git(advanced, "push", "origin", "main", env=repo.env)
+
+    observed: list[Path] = []
+    with pytest.raises(RuntimeError, match="boom"):
+        async with ephemeral_apply_checkout(
+            repo.remote.as_uri(),
+            token=token,
+            ref="main",
+            commit=repo.initial_head,
+        ) as checkout:
+            observed.append(checkout)
+            assert checkout.exists()
+            assert _git(checkout, "rev-parse", "HEAD", env=repo.env).strip() == (repo.initial_head)
+            assert not (checkout / "CHANGELOG.md").exists()
+            assert token not in _git(checkout, "remote", "-v", env=repo.env)
+            assert token not in _git(checkout, "config", "--list", env=repo.env)
+            raise RuntimeError("boom")
+
+    assert len(observed) == 1
+    assert not observed[0].exists()
+    assert list(apply_tmp.iterdir()) == []
 
 
 # ===========================================================================

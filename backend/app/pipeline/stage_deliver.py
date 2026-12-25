@@ -13,7 +13,9 @@ remote branch and pull request. It enforces every approval invariant:
   modified), applies the exact patch only after ``git apply --check``, verifies
   the changed files against ``target_files + regression_test_path``,
   re-verifies red->green in a sandbox, commits on ``sentinelos/fix-<id>`` and
-  pushes without force.
+  pushes without force. When no local checkout exists on the API host, a fresh
+  ephemeral shallow clone is created on demand with a GitHub App installation
+  token and removed unconditionally in ``finally``.
 * Pull requests are created with scrubbed Markdown evidence and are never
   merged automatically.
 """
@@ -22,7 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,7 @@ from app.services.github_app import (
     build_pr_body,
 )
 from app.services.memory import store_memory
+from app.services.repository import _sanitize_git_text, ephemeral_apply_checkout
 from app.services.worktree import (
     IsolatedWorktree,
     WorktreeApplyError,
@@ -186,29 +189,154 @@ def _validate_request(
         raise DeliveryConflictError("patch attempt has no target files")
 
 
-def _resolve_checkout(
+def _find_local_checkout(
     *,
     repository: Repository,
     settings: Settings,
     source_checkout: str | Path | None,
-) -> Path:
+) -> Path | None:
+    full_name = (repository.full_name or "").strip()
     if source_checkout is not None:
         candidate = Path(source_checkout).expanduser()
     else:
+        if not full_name:
+            return None
         candidate = Path(settings.sentinelos_repository_root).expanduser() / Path(
-            *repository.full_name.split("/")
+            *full_name.split("/")
         )
     try:
         resolved = candidate.resolve(strict=True)
-    except OSError as exc:
-        raise DeliveryUnavailableError(
-            "UNAVAILABLE: repository checkout is not available for apply-fix"
-        ) from exc
+    except OSError:
+        return None
     if not resolved.is_dir():
+        return None
+    return resolved
+
+
+def _ephemeral_clone_url(repository: Repository, remote_url: str | None) -> str:
+    full_name = (repository.full_name or "").strip()
+    override = (remote_url or "").strip()
+    if override:
+        return override
+    return f"https://github.com/{full_name}.git"
+
+
+async def _resolve_installation_id_for_delivery(
+    *,
+    repository: Repository,
+    github_client: GitHubAppClient,
+) -> int | None:
+    installation_id = repository.github_installation_id
+    if installation_id is not None:
+        return installation_id
+    resolver = getattr(github_client, "resolve_repository_installation_id", None)
+    if resolver is None:
+        return None
+    try:
+        resolved = await resolver(repository.full_name)
+    except GitHubUnavailableError:
+        # Let get_installation_token decide: local-only fallback can still work
+        # in SENTINELOS_ENV=local, otherwise it fails cleanly as UNAVAILABLE.
+        return None
+    except Exception as exc:
         raise DeliveryUnavailableError(
-            "UNAVAILABLE: repository checkout is not available for apply-fix"
+            f"UNAVAILABLE: GitHub App installation lookup failed: {_scrub_error(str(exc))}"
+        ) from exc
+    if isinstance(resolved, bool) or not isinstance(resolved, int) or resolved <= 0:
+        raise DeliveryUnavailableError(
+            "UNAVAILABLE: GitHub App installation lookup returned an invalid id"
         )
     return resolved
+
+
+def _incident_base_commit(incident: Incident) -> str | None:
+    """Return a full base-commit SHA when the incident payload pins one."""
+
+    candidates: list[Any] = [getattr(incident, "base_commit", None)]
+    payload = incident.raw_payload_scrubbed
+    if isinstance(payload, dict):
+        candidates.extend([payload.get("base_commit"), payload.get("base_sha")])
+        pull_request = payload.get("pull_request")
+        if isinstance(pull_request, dict):
+            base = pull_request.get("base")
+            if isinstance(base, dict):
+                candidates.append(base.get("sha"))
+        webhook = payload.get("webhook")
+        if isinstance(webhook, dict):
+            candidates.append(webhook.get("base_commit"))
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        cleaned = candidate.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40,64}", cleaned):
+            return cleaned
+    return None
+
+
+@contextlib.asynccontextmanager
+async def _delivery_checkout(
+    *,
+    repository: Repository,
+    settings: Settings,
+    source_checkout: str | Path | None,
+    remote_url: str | None,
+    github_client: GitHubAppClient,
+    base_commit: str | None,
+) -> AsyncIterator[tuple[Path, int | None]]:
+    local_checkout = _find_local_checkout(
+        repository=repository,
+        settings=settings,
+        source_checkout=source_checkout,
+    )
+    if local_checkout is not None:
+        yield local_checkout, repository.github_installation_id
+        return
+
+    full_name = (repository.full_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", full_name):
+        raise DeliveryUnavailableError(
+            "UNAVAILABLE: repository full_name is invalid for ephemeral checkout"
+        )
+    installation_id = await _resolve_installation_id_for_delivery(
+        repository=repository,
+        github_client=github_client,
+    )
+    clone_url = _ephemeral_clone_url(repository, remote_url)
+    token: str | None = None
+    try:
+        token = await github_client.get_installation_token(
+            repo_full_name=full_name,
+            installation_id=installation_id,
+            permissions={"contents": "read"},
+        )
+    except Exception as exc:
+        raise DeliveryUnavailableError(
+            "UNAVAILABLE: GitHub App credentials unavailable for ephemeral checkout: "
+            f"{_scrub_error(str(exc))}"
+        ) from exc
+    if not isinstance(token, str) or not token.strip():
+        raise DeliveryUnavailableError(
+            "UNAVAILABLE: GitHub App credentials unavailable for ephemeral checkout"
+        )
+    checkout_kwargs: dict[str, Any] = {
+        "token": token,
+        "ref": repository.default_branch or "main",
+    }
+    if base_commit is not None:
+        checkout_kwargs["commit"] = base_commit
+    checkout_cm = ephemeral_apply_checkout(clone_url, **checkout_kwargs)
+    try:
+        checkout_path = await checkout_cm.__aenter__()
+    except Exception as exc:
+        detail = _scrub_error(_sanitize_git_text(str(exc), (token,)))
+        raise DeliveryUnavailableError(
+            f"UNAVAILABLE: ephemeral repository checkout failed: {detail}"
+        ) from exc
+    try:
+        yield checkout_path, installation_id
+    finally:
+        with contextlib.suppress(Exception):
+            await checkout_cm.__aexit__(None, None, None)
 
 
 async def _verify_in_sandbox(
@@ -318,6 +446,7 @@ async def _push_and_open_pr(
     sandbox_result: Any,
     github_client: GitHubAppClient,
     remote_url: str | None,
+    installation_id: int | None,
 ) -> tuple[str, str, str]:
     """Commit, push the fix branch without force, and open the review PR."""
 
@@ -337,7 +466,7 @@ async def _push_and_open_pr(
     if scheme in {"http", "https"}:
         push_token = await github_client.get_installation_token(
             repo_full_name=repository.full_name,
-            installation_id=repository.github_installation_id,
+            installation_id=installation_id,
         )
         push_secrets = (push_token,)
     await worktree.push(remote_url=origin, secrets=push_secrets, auth_token=push_token)
@@ -370,7 +499,7 @@ async def _push_and_open_pr(
         base_branch=repository.default_branch,
         title=commit_title,
         body=body,
-        installation_id=repository.github_installation_id,
+        installation_id=installation_id,
     )
     return commit_sha, pr.html_url, worktree.branch
 
@@ -545,11 +674,8 @@ async def deliver_patch(
         raise DeliveryUnavailableError("UNAVAILABLE: sandbox runner is not configured")
     if github_client is None:
         raise DeliveryUnavailableError("UNAVAILABLE: GitHub App client is not configured")
-    checkout_path = _resolve_checkout(
-        repository=repository,
-        settings=active_settings,
-        source_checkout=source_checkout,
-    )
+    incident_base_commit = _incident_base_commit(incident)
+    worktree_base_ref = incident_base_commit or (repository.default_branch or "main")
 
     # Capture primitives before the status transition commit expires ORM state.
     incident_id_value = incident.id
@@ -562,175 +688,190 @@ async def deliver_patch(
     stored_diff_sha = patch.diff_sha256
     stored_test_sha = patch.test_sha256
 
-    # Atomic awaiting_approval -> applying transition. The conditional UPDATE is
-    # the single claim: if two approval requests race, exactly one matches a row
-    # and the loser gets 409 without pushing or opening a PR.
-    transition = await session.execute(
-        update(Incident)
-        .where(
-            Incident.id == incident_id_value,
-            Incident.org_id == org_id,
-            Incident.status == IncidentStatus.AWAITING_APPROVAL.value,
+    async with _delivery_checkout(
+        repository=repository,
+        settings=active_settings,
+        source_checkout=source_checkout,
+        remote_url=remote_url,
+        github_client=github_client,
+        base_commit=incident_base_commit,
+    ) as (checkout_path, installation_id):
+        # Atomic awaiting_approval -> applying transition. The conditional UPDATE is
+        # the single claim: if two approval requests race, exactly one matches a row
+        # and the loser gets 409 without pushing or opening a PR.
+        transition = await session.execute(
+            update(Incident)
+            .where(
+                Incident.id == incident_id_value,
+                Incident.org_id == org_id,
+                Incident.status == IncidentStatus.AWAITING_APPROVAL.value,
+            )
+            .values(status=IncidentStatus.APPLYING.value, updated_at=utcnow())
+            .execution_options(synchronize_session=False)
         )
-        .values(status=IncidentStatus.APPLYING.value, updated_at=utcnow())
-        .execution_options(synchronize_session=False)
-    )
-    if (getattr(transition, "rowcount", 0) or 0) != 1:
-        await session.rollback()
-        raise DeliveryConflictError("incident is no longer awaiting approval (concurrent decision)")
-    _timeline(
-        session,
-        incident_id=incident_id_value,
-        stage="deliver",
-        event_type=TimelineEventType.STAGE_START,
-        actor=actor_name[:128],
-        message=f"Applying approved patch attempt {attempt_number} in isolated worktree",
-        payload={
-            "patch_attempt_id": str(patch_id_value),
-            "approved_by": clean_approver,
-            "diff_sha256": stored_diff_sha,
-            "test_sha256": stored_test_sha,
-        },
-    )
-    await session.commit()
-    # Re-hydrate expired ORM instances for sessions with expire_on_commit=True.
-    await session.refresh(incident)
-    await session.refresh(organization)
-    await session.refresh(repository)
-    await session.refresh(patch)
-
-    commit_sha: str | None = None
-    pr_url: str | None = None
-    branch: str | None = None
-    sandbox_result: Any = None
-    try:
-        async with isolated_worktree(
-            checkout_path,
-            short_id=incident_id_value.hex[:12],
-            base_ref=repository.default_branch,
-        ) as worktree:
-            changed = await worktree.apply_patch(
-                unified_diff=unified_diff,
-                regression_test_path=regression_test_path,
-                regression_test_code=regression_test_code,
-                target_files=target_files,
+        if (getattr(transition, "rowcount", 0) or 0) != 1:
+            await session.rollback()
+            raise DeliveryConflictError(
+                "incident is no longer awaiting approval (concurrent decision)"
             )
-            del changed  # verified against target_files + regression test inside apply_patch
-            sandbox_result = await _verify_in_sandbox(
-                runner=sandbox_runner,
-                incident=incident,
-                repository=repository,
-                organization=organization,
-                patch=patch,
-                baseline_checkout=checkout_path,
-            )
-            commit_sha, pr_url, branch = await _push_and_open_pr(
-                worktree=worktree,
-                incident=incident,
-                repository=repository,
-                patch=patch,
-                sandbox_result=sandbox_result,
-                github_client=github_client,
-                remote_url=remote_url,
-            )
-    except Exception as exc:
-        mapped = _normalize_delivery_exception(exc)
-        await _mark_delivery_blocked(
+        _timeline(
             session,
             incident_id=incident_id_value,
+            stage="deliver",
+            event_type=TimelineEventType.STAGE_START,
             actor=actor_name[:128],
-            message=str(mapped),
+            message=f"Applying approved patch attempt {attempt_number} in isolated worktree",
             payload={
                 "patch_attempt_id": str(patch_id_value),
-                "decision": ApprovalDecision.APPROVED.value,
+                "approved_by": clean_approver,
                 "diff_sha256": stored_diff_sha,
                 "test_sha256": stored_test_sha,
             },
         )
-        if mapped is exc:
-            raise
-        raise mapped from exc
+        await session.commit()
+        # Re-hydrate expired ORM instances for sessions with expire_on_commit=True.
+        await session.refresh(incident)
+        await session.refresh(organization)
+        await session.refresh(repository)
+        await session.refresh(patch)
 
-    # Persist the successful delivery atomically.
-    if commit_sha is None or pr_url is None or branch is None:  # pragma: no cover - defensive
-        await _mark_delivery_blocked(
+        commit_sha: str | None = None
+        pr_url: str | None = None
+        branch: str | None = None
+        sandbox_result: Any = None
+        try:
+            async with isolated_worktree(
+                checkout_path,
+                short_id=incident_id_value.hex[:12],
+                base_ref=worktree_base_ref,
+            ) as worktree:
+                changed = await worktree.apply_patch(
+                    unified_diff=unified_diff,
+                    regression_test_path=regression_test_path,
+                    regression_test_code=regression_test_code,
+                    target_files=target_files,
+                )
+                del changed  # verified against target_files + regression test inside apply_patch
+                sandbox_result = await _verify_in_sandbox(
+                    runner=sandbox_runner,
+                    incident=incident,
+                    repository=repository,
+                    organization=organization,
+                    patch=patch,
+                    baseline_checkout=checkout_path,
+                )
+                commit_sha, pr_url, branch = await _push_and_open_pr(
+                    worktree=worktree,
+                    incident=incident,
+                    repository=repository,
+                    patch=patch,
+                    sandbox_result=sandbox_result,
+                    github_client=github_client,
+                    remote_url=remote_url,
+                    installation_id=installation_id,
+                )
+        except Exception as exc:
+            mapped = _normalize_delivery_exception(exc)
+            await _mark_delivery_blocked(
+                session,
+                incident_id=incident_id_value,
+                actor=actor_name[:128],
+                message=str(mapped),
+                payload={
+                    "patch_attempt_id": str(patch_id_value),
+                    "decision": ApprovalDecision.APPROVED.value,
+                    "diff_sha256": stored_diff_sha,
+                    "test_sha256": stored_test_sha,
+                },
+            )
+            if mapped is exc:
+                raise
+            raise mapped from exc
+
+        # Persist the successful delivery atomically.
+        if commit_sha is None or pr_url is None or branch is None:  # pragma: no cover - defensive
+            await _mark_delivery_blocked(
+                session,
+                incident_id=incident_id_value,
+                actor=actor_name[:128],
+                message="BLOCKED: delivery completed without commit/PR details",
+            )
+            raise DeliveryConflictError("delivery completed without commit/PR details")
+        fresh_incident = await session.get(Incident, incident_id_value)
+        fresh_patch = await session.get(PatchAttempt, patch_id_value)
+        if fresh_incident is None or fresh_patch is None:  # pragma: no cover - defensive
+            await _mark_delivery_blocked(
+                session,
+                incident_id=incident_id_value,
+                actor=actor_name[:128],
+                message="BLOCKED: incident or patch attempt disappeared during delivery",
+            )
+            raise DeliveryConflictError("incident or patch attempt disappeared during delivery")
+
+        approval = Approval(
+            incident_id=incident_id_value,
+            patch_attempt_id=patch_id_value,
+            approved_by=clean_approver,
+            decision=ApprovalDecision.APPROVED.value,
+            diff_sha256=stored_diff_sha,
+            test_sha256=stored_test_sha,
+            reason=clean_reason,
+            created_at=utcnow(),
+        )
+        session.add(approval)
+        provider_value = getattr(sandbox_result, "provider", None)
+        fresh_patch.red_before_pass = getattr(sandbox_result, "red_before_pass", True)
+        fresh_patch.green_after_pass = getattr(sandbox_result, "green_after_pass", True)
+        fresh_patch.existing_tests_pass = getattr(sandbox_result, "existing_tests_pass", True)
+        fresh_patch.sandbox_provider = str(getattr(provider_value, "value", provider_value) or "")
+        try:
+            fresh_patch.sandbox_duration_sec = max(
+                0.0, float(getattr(sandbox_result, "duration_sec", 0.0) or 0.0)
+            )
+        except (TypeError, ValueError):
+            fresh_patch.sandbox_duration_sec = 0.0
+        fresh_patch.sandbox_stdout = scrub_text(getattr(sandbox_result, "stdout", "") or "")[
+            :20_000
+        ]
+        fresh_patch.sandbox_stderr = scrub_text(getattr(sandbox_result, "stderr", "") or "")[
+            :20_000
+        ]
+        fresh_incident.status = IncidentStatus.PR_OPENED.value
+        fresh_incident.pr_url = pr_url[:1024]
+        fresh_incident.error_message = None
+        fresh_incident.updated_at = utcnow()
+        _timeline(
             session,
             incident_id=incident_id_value,
-            actor=actor_name[:128],
-            message="BLOCKED: delivery completed without commit/PR details",
+            stage="deliver",
+            event_type=TimelineEventType.APPROVAL,
+            actor=clean_approver,
+            message=f"Approved patch pushed on {branch} and pull request opened",
+            payload={
+                "decision": ApprovalDecision.APPROVED.value,
+                "patch_attempt_id": str(patch_id_value),
+                "approved_by": clean_approver,
+                "diff_sha256": stored_diff_sha,
+                "test_sha256": stored_test_sha,
+                "branch": branch,
+                "commit_sha": commit_sha,
+                "pr_url": pr_url,
+            },
         )
-        raise DeliveryConflictError("delivery completed without commit/PR details")
-    fresh_incident = await session.get(Incident, incident_id_value)
-    fresh_patch = await session.get(PatchAttempt, patch_id_value)
-    if fresh_incident is None or fresh_patch is None:  # pragma: no cover - defensive
-        await _mark_delivery_blocked(
-            session,
+        await session.flush()
+        approval_id = approval.id
+        await session.commit()
+        return DeliveryDecisionResult(
             incident_id=incident_id_value,
-            actor=actor_name[:128],
-            message="BLOCKED: incident or patch attempt disappeared during delivery",
+            patch_attempt_id=patch_id_value,
+            approval_id=approval_id,
+            decision=ApprovalDecision.APPROVED,
+            status=IncidentStatus.PR_OPENED,
+            pr_url=pr_url,
+            branch=branch,
+            commit_sha=commit_sha,
+            message="Patch applied, re-verified, pushed and pull request opened",
         )
-        raise DeliveryConflictError("incident or patch attempt disappeared during delivery")
-
-    approval = Approval(
-        incident_id=incident_id_value,
-        patch_attempt_id=patch_id_value,
-        approved_by=clean_approver,
-        decision=ApprovalDecision.APPROVED.value,
-        diff_sha256=stored_diff_sha,
-        test_sha256=stored_test_sha,
-        reason=clean_reason,
-        created_at=utcnow(),
-    )
-    session.add(approval)
-    provider_value = getattr(sandbox_result, "provider", None)
-    fresh_patch.red_before_pass = getattr(sandbox_result, "red_before_pass", True)
-    fresh_patch.green_after_pass = getattr(sandbox_result, "green_after_pass", True)
-    fresh_patch.existing_tests_pass = getattr(sandbox_result, "existing_tests_pass", True)
-    fresh_patch.sandbox_provider = str(getattr(provider_value, "value", provider_value) or "")
-    try:
-        fresh_patch.sandbox_duration_sec = max(
-            0.0, float(getattr(sandbox_result, "duration_sec", 0.0) or 0.0)
-        )
-    except (TypeError, ValueError):
-        fresh_patch.sandbox_duration_sec = 0.0
-    fresh_patch.sandbox_stdout = scrub_text(getattr(sandbox_result, "stdout", "") or "")[:20_000]
-    fresh_patch.sandbox_stderr = scrub_text(getattr(sandbox_result, "stderr", "") or "")[:20_000]
-    fresh_incident.status = IncidentStatus.PR_OPENED.value
-    fresh_incident.pr_url = pr_url[:1024]
-    fresh_incident.error_message = None
-    fresh_incident.updated_at = utcnow()
-    _timeline(
-        session,
-        incident_id=incident_id_value,
-        stage="deliver",
-        event_type=TimelineEventType.APPROVAL,
-        actor=clean_approver,
-        message=f"Approved patch pushed on {branch} and pull request opened",
-        payload={
-            "decision": ApprovalDecision.APPROVED.value,
-            "patch_attempt_id": str(patch_id_value),
-            "approved_by": clean_approver,
-            "diff_sha256": stored_diff_sha,
-            "test_sha256": stored_test_sha,
-            "branch": branch,
-            "commit_sha": commit_sha,
-            "pr_url": pr_url,
-        },
-    )
-    await session.flush()
-    approval_id = approval.id
-    await session.commit()
-    return DeliveryDecisionResult(
-        incident_id=incident_id_value,
-        patch_attempt_id=patch_id_value,
-        approval_id=approval_id,
-        decision=ApprovalDecision.APPROVED,
-        status=IncidentStatus.PR_OPENED,
-        pr_url=pr_url,
-        branch=branch,
-        commit_sha=commit_sha,
-        message="Patch applied, re-verified, pushed and pull request opened",
-    )
 
 
 __all__: Sequence[str] = (
