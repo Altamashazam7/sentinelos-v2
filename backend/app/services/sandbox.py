@@ -57,7 +57,11 @@ from app.pipeline.orchestrator import (
     SandboxUnavailableError,
 )
 from app.security import scrub_text
-from app.services.output import truncate_output
+from app.services.output import (
+    format_failure_excerpt,
+    strip_pytest_warning_noise,
+    truncate_output,
+)
 from app.settings import Settings, get_settings
 
 # ===========================================================================
@@ -658,10 +662,12 @@ def _record_stage(
 def _failure_detail(result: CommandResult, *, max_bytes: int = 2000) -> str:
     """Return a bounded, scrubbed hint for a failed container command."""
 
-    detail = (result.stderr or result.stdout or "").strip()
+    stderr = strip_pytest_warning_noise(result.stderr or "").strip()
+    stdout = strip_pytest_warning_noise(result.stdout or "").strip()
+    detail = "\n".join(part for part in (stderr, stdout) if part)
     if not detail:
         return f"exit code {result.returncode} (no output)"
-    return truncate_output(scrub_text(detail), max_bytes)
+    return format_failure_excerpt(scrub_text(detail), max_bytes=max_bytes)
 
 
 def _finalize_result(
@@ -673,8 +679,12 @@ def _finalize_result(
 ) -> SandboxRunResult:
     # Bound first so secret/PII scrubbing never runs over unbounded container output,
     # then re-bound in case a redaction changed the byte length.
-    stdout = truncate_output(scrub_text(truncate_output("\n".join(buffers.stdout))))
-    stderr = truncate_output(scrub_text(truncate_output("\n".join(buffers.stderr))))
+    stdout = truncate_output(
+        scrub_text(truncate_output(strip_pytest_warning_noise("\n".join(buffers.stdout))))
+    )
+    stderr = truncate_output(
+        scrub_text(truncate_output(strip_pytest_warning_noise("\n".join(buffers.stderr))))
+    )
     return SandboxRunResult(
         red_before_pass=state.red_before_pass,
         green_after_pass=state.green_after_pass,

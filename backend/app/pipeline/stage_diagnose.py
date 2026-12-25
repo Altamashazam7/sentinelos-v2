@@ -41,7 +41,7 @@ Return ONLY a single JSON object with these exact keys and no others:
 
 Rules:
 - Never invent files, stack frames, commits or test results not present in the evidence.
-- Prefer existing files from stack frames / related_files in target_files.
+- Prefer files where matching `symbol_definitions` or stack frames show the real `def`/`class` location in target_files, then other related_files.
 - If evidence is weak or ambiguous, report a confidence below 0.5 instead of guessing.
 - Do not include markdown fences, commentary or extra keys."""
 

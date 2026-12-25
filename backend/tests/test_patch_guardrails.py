@@ -38,10 +38,13 @@ from app.pipeline.orchestrator import (
     SandboxRunResult,
     run_incident,
 )
+from app.pipeline.stage_ingest import EvidenceBundle
 from app.pipeline.stage_patch import (
     PATCH_SYSTEM_PROMPT,
     DiffSyntaxError,
     PatchGuardrailError,
+    build_invalid_diff_retry_feedback,
+    build_patch_user_prompt,
     normalize_patch_text,
     parse_unified_diff,
     sha256_text,
@@ -643,6 +646,74 @@ def test_patch_system_prompt_requires_context_prefix_and_target_file_accuracy() 
         "do not list regression_test_path unless unified_diff also modifies it"
         in PATCH_SYSTEM_PROMPT
     )
+    assert "--- a/path" in PATCH_SYSTEM_PROMPT
+    assert "+++ b/path" in PATCH_SYSTEM_PROMPT
+    assert "@@ -old_start,old_count +new_start,new_count @@" in PATCH_SYSTEM_PROMPT
+    for marker in (
+        "*** Begin Patch",
+        "*** End Patch",
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** End of File ***",
+    ):
+        assert marker in PATCH_SYSTEM_PROMPT
+
+
+def test_patch_prompts_and_invalid_diff_feedback_forbid_codex_markers() -> None:
+    markers = (
+        "*** Begin Patch",
+        "*** End Patch",
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** End of File ***",
+    )
+    feedback = build_invalid_diff_retry_feedback(
+        "invalid unified diff: unexpected line in diff: '*** Begin Patch'"
+    )
+    assert "standard `git diff` unified diff" in feedback
+    assert "--- a/..." in feedback and "+++ b/..." in feedback
+    for marker in markers:
+        assert marker in feedback
+    assert "must be removed completely" in feedback
+
+    user_prompt = build_patch_user_prompt(
+        evidence=EvidenceBundle(title="Crash in foo"),
+        diagnosis=_hypothesis(),
+        attempt_number=2,
+        max_diff_files=3,
+        max_diff_lines=200,
+        previous_failure="invalid unified diff: invalid hunk line prefix: '*** End of File ***'",
+    )
+    for marker in ("*** Begin Patch", "*** End Patch", "*** Update File:", "*** End of File ***"):
+        assert marker in user_prompt
+    assert "standard `git diff` unified diff" in user_prompt
+    assert "--- a/path" in user_prompt and "+++ b/path" in user_prompt
+
+
+def test_codex_patch_markers_are_rejected_as_invalid_unified_diff(checkout: Path) -> None:
+    codex_diff = (
+        "*** Begin Patch\n"
+        "*** Update File: app/charges.py\n"
+        "@@ -1,3 +1,3 @@\n"
+        " from decimal import Decimal\n"
+        "-def charge(amount):\n"
+        "+def charge(amount):\n"
+        "*** End of File ***\n"
+    )
+    with pytest.raises(PatchGuardrailError) as exc_info:
+        validate_patch_proposal(
+            _proposal(diff=codex_diff, target_files=["app/charges.py"]),
+            checkout,
+            repository_root=checkout,
+        )
+    reason = exc_info.value.failure.reason
+    assert "invalid unified diff" in reason
+    assert "*** Begin Patch" in reason
+    feedback = build_invalid_diff_retry_feedback(reason)
+    assert "*** Begin Patch" in feedback
+    assert "*** End of File ***" in feedback
 
 
 # ===========================================================================
@@ -1041,6 +1112,52 @@ async def test_orchestrator_retries_with_exact_sandbox_stderr_feedback(
     assert timeline[-1].payload_json["attempt_number"] == 2
 
 
+async def test_orchestrator_validation_feedback_keeps_assertion_tail_over_pytest_warning(
+    checkout: Path,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_env(monkeypatch, MAX_PATCH_RETRIES="1")
+    _org_id, _repo_id, incident_id = await _seed_incident(session_factory)
+    noisy_stderr = (
+        "/usr/local/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: "
+        "PytestDeprecationWarning: The configuration option "
+        '"asyncio_default_fixture_loop_scope" is unset.\n'
+        "See page https://pytest-asyncio.readthedocs.io/en/latest/reference/"
+        "configuration.html#asyncio_default_fixture_loop_scope for information.\n"
+        + ("middle noise line for truncation\n" * 400)
+        + "=================================== FAILURES ===================================\n"
+        + "E   AssertionError: expected Decimal('2') got 2.0\n"
+        + "FAILED tests/test_charges_regression.py::test_charge_returns_decimal - AssertionError\n"
+    )
+    router = FakeRouter([_hypothesis(), _proposal(), _proposal()])
+    runner = FakeSandboxRunner([_failing_sandbox(noisy_stderr), _ok_sandbox()])
+
+    result = await run_incident(
+        incident_id,
+        checkout=checkout,
+        repository_root=checkout,
+        sandbox_runner=runner,
+        router=router,  # type: ignore[arg-type]
+        session_factory=session_factory,
+        settings=get_settings(),
+    )
+
+    assert result.status is IncidentStatus.AWAITING_APPROVAL
+    assert result.attempts == 2
+    retry_prompt = router.prompts[2]
+    assert "PytestDeprecationWarning" not in retry_prompt
+    assert "FAILURES" in retry_prompt
+    assert "AssertionError" in retry_prompt
+
+    attempts = await _fetch_patch_attempts(session_factory, incident_id)
+    assert attempts[0].block_reason is not None
+    assert "PytestDeprecationWarning" not in attempts[0].block_reason
+    assert "FAILURES" in attempts[0].block_reason
+    assert "AssertionError" in attempts[0].block_reason
+    assert len(attempts[0].block_reason) <= 1000
+
+
 async def test_orchestrator_triages_when_sandbox_retries_are_exhausted(
     checkout: Path,
     session_factory: async_sessionmaker[AsyncSession],
@@ -1246,6 +1363,8 @@ async def test_orchestrator_retries_invalid_diff_with_parser_feedback(
     assert "never drop that leading space" in feedback
     assert "do not put regression_test_path in target_files" in feedback
     assert "unified_diff also modifies it" in feedback
+    assert "*** Begin Patch" in feedback
+    assert "*** End of File ***" in feedback
     # The invalid diff never reached the sandbox; only the retried valid patch did.
     assert len(runner.requests) == 1
     assert runner.requests[0].unified_diff == normalize_patch_text(VALID_DIFF)

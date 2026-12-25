@@ -433,6 +433,97 @@ def test_find_related_files_ranks_and_ignores_blank_queries(
         repository.find_related_files(checkout, "charge", max_file_bytes=0)
 
 
+def test_find_symbol_definitions_locates_real_module_and_attaches_evidence(
+    repo_root: Path,
+) -> None:
+    checkout = repo_root / "symbols-checkout"
+    (checkout / "pkg").mkdir(parents=True)
+    real = checkout / "pkg" / "engine.py"
+    real.write_text(
+        "class Bar:\n    pass\n\n\ndef foo(value):\n    return value + 1\n",
+        encoding="utf-8",
+    )
+    noise_files = {
+        checkout / "tests" / "test_engine.py": "def foo(value):\n    pass\n",
+        checkout / "docs" / "guide.py": "class Bar:\n    pass\n",
+        checkout / ".hidden" / "private.py": "def foo(value):\n    pass\n",
+    }
+    for path, content in noise_files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    outside = repo_root / "outside-symbols"
+    outside.mkdir()
+    (outside / "leak.py").write_text("def foo(value):\n    pass\n", encoding="utf-8")
+    link = checkout / "linked"
+    try:
+        create_dir_link(link, outside)
+        found = repository.find_symbol_definitions(
+            checkout,
+            "AssertionError in foo and Bar when calling foo(1)",
+            title="foo and Bar misbehave",
+            repository_root=repo_root,
+        )
+        by_symbol = {item.symbol: item for item in found}
+        assert by_symbol["foo"].kind == "def"
+        assert by_symbol["foo"].file == "pkg/engine.py"
+        assert by_symbol["foo"].line == 5
+        assert by_symbol["foo"].location == "pkg/engine.py:5"
+        assert "def foo(value):" in by_symbol["foo"].snippet
+        assert by_symbol["Bar"].kind == "class"
+        assert by_symbol["Bar"].file == "pkg/engine.py"
+        assert by_symbol["Bar"].line == 1
+        assert all(
+            not item.file.startswith(("tests/", "docs/", ".hidden/", "linked/")) for item in found
+        )
+
+        bundle = stage_ingest.build_evidence_bundle(
+            title="foo and Bar crash",
+            logs=(
+                ">>> from pkg.engine import foo\n"
+                ">>> foo(1)\n"
+                "AssertionError: Bar returned the wrong value\n"
+            ),
+            checkout=checkout,
+            repository_root=repo_root,
+        )
+        assert any(
+            item.symbol == "foo"
+            and item.kind == "def"
+            and item.file == "pkg/engine.py"
+            and item.line == 5
+            for item in bundle.symbol_definitions
+        )
+        assert any(
+            item.symbol == "Bar"
+            and item.kind == "class"
+            and item.file == "pkg/engine.py"
+            and item.line == 1
+            for item in bundle.symbol_definitions
+        )
+        assert bundle.related_files[0] == "pkg/engine.py"
+        compact = bundle.compact_json()
+        rendered = bundle.render_text()
+        assert "pkg/engine.py:5" in compact
+        assert "pkg/engine.py:5" in rendered
+        assert '"symbol_definitions":[' in compact
+        assert all(
+            not item.file.startswith(("tests/", "docs/", ".hidden/", "linked/"))
+            for item in bundle.symbol_definitions
+        )
+        serialized = compact
+        assert "OUTSIDE" not in serialized
+    finally:
+        remove_dir_link(link)
+        if link.exists():
+            remove_dir_link(link)
+
+    with pytest.raises(ValueError):
+        repository.find_symbol_definitions(checkout, "foo", max_results=0)
+    with pytest.raises(ValueError):
+        repository.find_symbol_definitions(checkout, "foo", max_results=True)  # type: ignore[arg-type]
+    assert repository.find_symbol_definitions(checkout, "the and with") == []
+
+
 def test_get_recent_commits_metadata_scrubbing_and_path_filters(
     repo_root: Path, git_checkout: dict[str, Any]
 ) -> None:

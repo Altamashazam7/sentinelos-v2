@@ -80,7 +80,125 @@ SKIP_DIR_NAMES: frozenset[str] = frozenset(
     }
 )
 
+SYMBOL_SKIP_DIR_NAMES: frozenset[str] = SKIP_DIR_NAMES | frozenset(
+    {
+        "test",
+        "tests",
+        "testing",
+        "docs",
+        "doc",
+        "documentation",
+        "examples",
+        "example",
+        "site-packages",
+    }
+)
+MAX_SYMBOL_CANDIDATES = 24
+MAX_SYMBOL_RESULTS = 12
+MAX_SYMBOL_FILES_SCANNED = 1200
+MAX_SYMBOL_FILE_BYTES = 512_000
+MAX_SYMBOL_TOTAL_SCAN_BYTES = 8_000_000
+
 _QUERY_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_SYMBOL_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,63}")
+_SYMBOL_FROM_IMPORT_RE = re.compile(r"\bfrom\s+[A-Za-z_][\w.]*\s+import\s+([^\n]+)")
+_SYMBOL_DEF_OR_CLASS_RE = re.compile(r"\b(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]{1,63})")
+_SYMBOL_DECORATOR_RE = re.compile(r"@([A-Za-z_][\w.]*)")
+_SYMBOL_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{1,63})\s*\(")
+_PY_DEF_LINE_RE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
+_PY_CLASS_LINE_RE = re.compile(r"^[ \t]*class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b")
+_SYMBOL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "assert",
+        "async",
+        "await",
+        "bool",
+        "break",
+        "bytes",
+        "callable",
+        "class",
+        "continue",
+        "def",
+        "del",
+        "dict",
+        "elif",
+        "else",
+        "except",
+        "false",
+        "finally",
+        "float",
+        "for",
+        "from",
+        "global",
+        "if",
+        "import",
+        "in",
+        "int",
+        "is",
+        "lambda",
+        "len",
+        "list",
+        "map",
+        "none",
+        "nonlocal",
+        "not",
+        "object",
+        "open",
+        "or",
+        "pass",
+        "print",
+        "raise",
+        "range",
+        "return",
+        "reversed",
+        "self",
+        "set",
+        "sorted",
+        "str",
+        "super",
+        "true",
+        "try",
+        "tuple",
+        "type",
+        "valueerror",
+        "assertionerror",
+        "lookuperror",
+        "overflowerror",
+        "typeerror",
+        "keyerror",
+        "attributeerror",
+        "runtimeerror",
+        "exception",
+        "error",
+        "line",
+        "file",
+        "test",
+        "tests",
+        "the",
+        "and",
+        "with",
+        "this",
+        "that",
+        "into",
+        "after",
+        "before",
+        "when",
+        "while",
+        "should",
+        "must",
+        "never",
+        "always",
+        "returns",
+        "raises",
+        "leaves",
+        "append",
+        "extend",
+        "items",
+        "keys",
+        "values",
+        "get",
+    }
+)
 _QUERY_STOPWORDS: frozenset[str] = frozenset(
     {
         "the",
@@ -180,6 +298,21 @@ class CommitInfo:
     date: str
     subject: str
     files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolDefinition:
+    """A bounded, read-only match of a likely symbol definition in source."""
+
+    symbol: str
+    kind: str
+    file: str
+    line: int
+    snippet: str
+
+    @property
+    def location(self) -> str:
+        return f"{self.file}:{self.line}"
 
 
 # ===========================================================================
@@ -746,6 +879,194 @@ def find_related_files(
 
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [path for _score, path in scored[:max_results]]
+
+
+def _extract_symbol_candidates(
+    text: str,
+    *,
+    title: str = "",
+    max_symbols: int = MAX_SYMBOL_CANDIDATES,
+) -> list[str]:
+    """Extract bounded, likely Python symbol names from incident text."""
+
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: str) -> None:
+        if len(candidates) >= max_symbols:
+            return
+        token = raw.strip()
+        if not token or len(token) < 2 or len(token) > 64:
+            return
+        if not token.isidentifier() or token in seen:
+            return
+        if token.lower() in _SYMBOL_STOPWORDS:
+            return
+        if token.startswith("test_"):
+            return
+        seen.add(token)
+        candidates.append(token)
+
+    # Priority 1: explicit code-like contexts (defs/classes, imports, decorators, calls).
+    for match in _SYMBOL_DEF_OR_CLASS_RE.finditer(text):
+        add(match.group(1))
+    for match in _SYMBOL_FROM_IMPORT_RE.finditer(text):
+        imported = match.group(1).strip()
+        if imported.startswith("("):
+            end = imported.find(")")
+            if end != -1:
+                imported = imported[1:end]
+        for part in imported.split(","):
+            names = [piece.strip() for piece in re.split(r"\s+as\s+", part)]
+            for name in names:
+                add(name.split(".")[-1])
+    for match in _SYMBOL_DECORATOR_RE.finditer(text):
+        add(match.group(1).split(".")[-1])
+    for match in _SYMBOL_CALL_RE.finditer(text):
+        add(match.group(1))
+
+    # Priority 2: snake_case / CamelCase identifiers anywhere in the incident text.
+    for token in _SYMBOL_IDENTIFIER_RE.findall(text):
+        if "_" in token or (not token.islower() and not token.isupper()):
+            add(token)
+
+    # Priority 3: plain title words are a bounded fallback for prose titles.
+    for token in _SYMBOL_IDENTIFIER_RE.findall(title or ""):
+        if token.islower() and len(token) >= 3:
+            add(token)
+    return candidates
+
+
+def _is_link_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        return bool(callable(is_junction) and is_junction())
+    except OSError:
+        return True
+
+
+def find_symbol_definitions(
+    checkout: str | Path,
+    text: str,
+    *,
+    title: str = "",
+    max_symbols: int = MAX_SYMBOL_CANDIDATES,
+    max_results: int = MAX_SYMBOL_RESULTS,
+    max_files_scanned: int = MAX_SYMBOL_FILES_SCANNED,
+    max_file_bytes: int = MAX_SYMBOL_FILE_BYTES,
+    max_total_scan_bytes: int = MAX_SYMBOL_TOTAL_SCAN_BYTES,
+    repository_root: str | Path | None = None,
+) -> list[SymbolDefinition]:
+    """Safely locate bounded ``def <sym>`` / ``class <sym>`` source definitions.
+
+    Read-only and symlink-safe: walks only regular files under the checkout,
+    skips hidden/test/docs/VCS/cache directories, never follows or reads
+    symlinks/junctions, and caps file count, per-file bytes and total bytes
+    scanned. Results are ranked by candidate priority then path and line.
+    """
+
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    if not isinstance(title, str):
+        raise TypeError("title must be a string")
+    for name, value in (
+        ("max_symbols", max_symbols),
+        ("max_results", max_results),
+        ("max_files_scanned", max_files_scanned),
+        ("max_file_bytes", max_file_bytes),
+        ("max_total_scan_bytes", max_total_scan_bytes),
+    ):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    checkout_resolved = resolve_checkout_path(checkout, repository_root)
+    candidates = _extract_symbol_candidates(text, title=title, max_symbols=max_symbols)
+    if not candidates:
+        return []
+    candidate_rank = {name: index for index, name in enumerate(candidates)}
+    matches: list[tuple[int, str, int, SymbolDefinition]] = []
+    per_symbol_counts: dict[str, int] = {}
+    files_scanned = 0
+    total_bytes = 0
+
+    for current_root, dirnames, filenames in os.walk(
+        checkout_resolved, topdown=True, followlinks=False
+    ):
+        if files_scanned >= max_files_scanned or total_bytes >= max_total_scan_bytes:
+            break
+        current_path = Path(current_root)
+        kept_dirs: list[str] = []
+        for dirname in sorted(dirnames):
+            if dirname.startswith(".") or dirname in SYMBOL_SKIP_DIR_NAMES:
+                continue
+            candidate_dir = current_path / dirname
+            if _is_link_path(candidate_dir):
+                continue
+            try:
+                resolved_dir = candidate_dir.resolve()
+            except OSError:
+                continue
+            if resolved_dir.is_relative_to(checkout_resolved):
+                kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+
+        for filename in sorted(filenames):
+            if files_scanned >= max_files_scanned or total_bytes >= max_total_scan_bytes:
+                break
+            if filename.startswith(".") or not filename.endswith(".py"):
+                continue
+            candidate_file = current_path / filename
+            if _is_link_path(candidate_file):
+                continue
+            try:
+                resolved_file = candidate_file.resolve()
+                if not resolved_file.is_relative_to(checkout_resolved):
+                    continue
+                if not resolved_file.is_file():
+                    continue
+                size = resolved_file.stat().st_size
+                if size > max_file_bytes:
+                    continue
+                if total_bytes + size > max_total_scan_bytes:
+                    break
+                raw = resolved_file.read_bytes()
+            except OSError:
+                continue
+            files_scanned += 1
+            total_bytes += len(raw)
+            if b"\x00" in raw[:4096]:
+                continue
+            source_text = raw.decode("utf-8", errors="ignore")
+            rel_path = candidate_file.relative_to(checkout_resolved).as_posix()
+            for line_number, line in enumerate(source_text.splitlines(), 1):
+                match = _PY_DEF_LINE_RE.match(line)
+                kind = "def"
+                if match is None:
+                    match = _PY_CLASS_LINE_RE.match(line)
+                    kind = "class"
+                if match is None:
+                    continue
+                name = match.group(1)
+                rank = candidate_rank.get(name)
+                if rank is None:
+                    continue
+                if per_symbol_counts.get(name, 0) >= max_results:
+                    continue
+                per_symbol_counts[name] = per_symbol_counts.get(name, 0) + 1
+                definition = SymbolDefinition(
+                    symbol=name,
+                    kind=kind,
+                    file=rel_path,
+                    line=line_number,
+                    snippet=scrub_text(line.strip())[:240],
+                )
+                matches.append((rank, rel_path, line_number, definition))
+
+    matches.sort(key=lambda item: (item[0], item[1].casefold(), item[2]))
+    return [item[3] for item in matches[:max_results]]
 
 
 def get_dependency_manifest(

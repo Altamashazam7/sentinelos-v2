@@ -60,7 +60,7 @@ from app.services.billing import QuotaExceededError, enforce_monthly_quota
 from app.services.github_app import GitHubAppClient
 from app.services.llm_router import LLMError, LLMRouter
 from app.services.memory import MemoryMatch, query_similar_memories
-from app.services.output import truncate_output
+from app.services.output import format_failure_excerpt, truncate_output
 from app.services.telemetry import log_event
 from app.settings import Settings, get_settings
 
@@ -923,7 +923,10 @@ async def _run_pipeline(
                     f"Sandbox environment error: {sandbox_result.environment_error}"
                 )
                 attempt_row.status = PatchStatus.BLOCKED.value
-                attempt_row.block_reason = scrub_text(environment_reason)[:1000]
+                attempt_row.block_reason = (
+                    format_failure_excerpt(scrub_text(environment_reason), max_bytes=1000)
+                    or scrub_text(environment_reason)[:1000]
+                )
                 return await _block(
                     session,
                     incident,
@@ -940,7 +943,9 @@ async def _run_pipeline(
                         "green_after_pass": sandbox_result.green_after_pass,
                         "existing_tests_pass": sandbox_result.existing_tests_pass,
                         "sandbox_provider": attempt_row.sandbox_provider,
-                        "stderr_excerpt": sandbox_result.stderr[:2000],
+                        "stderr_excerpt": format_failure_excerpt(
+                            sandbox_result.stderr or "", max_bytes=2000
+                        ),
                     },
                 )
 
@@ -979,11 +984,16 @@ async def _run_pipeline(
                 )
 
             attempt_row.status = PatchStatus.REJECTED.value
+            raw_failure_text = scrub_text(sandbox_result.stderr or "")
+            failure_summary = format_failure_excerpt(raw_failure_text, max_bytes=1000)
+            if not failure_summary.strip() and (sandbox_result.stdout or "").strip():
+                failure_summary = format_failure_excerpt(
+                    scrub_text(sandbox_result.stdout), max_bytes=1000
+                )
             failure_summary = (
-                scrub_text(sandbox_result.stderr).strip()
-                or "sandbox verification did not satisfy red->green checks"
+                failure_summary.strip() or "sandbox verification did not satisfy red->green checks"
             )
-            attempt_row.block_reason = failure_summary[:1000]
+            attempt_row.block_reason = failure_summary
             # Exact stderr is forwarded into the next patch prompt (router scrubs egress).
             previous_failure = sandbox_result.stderr or sandbox_result.stdout or failure_summary
 
@@ -1004,7 +1014,9 @@ async def _run_pipeline(
                         "red_before_pass": sandbox_result.red_before_pass,
                         "green_after_pass": sandbox_result.green_after_pass,
                         "existing_tests_pass": sandbox_result.existing_tests_pass,
-                        "stderr_excerpt": sandbox_result.stderr[:2000],
+                        "stderr_excerpt": format_failure_excerpt(
+                            sandbox_result.stderr or "", max_bytes=2000
+                        ),
                     },
                 )
                 continue
@@ -1026,7 +1038,9 @@ async def _run_pipeline(
                     "red_before_pass": sandbox_result.red_before_pass,
                     "green_after_pass": sandbox_result.green_after_pass,
                     "existing_tests_pass": sandbox_result.existing_tests_pass,
-                    "stderr_excerpt": sandbox_result.stderr[:2000],
+                    "stderr_excerpt": format_failure_excerpt(
+                        sandbox_result.stderr or "", max_bytes=2000
+                    ),
                 },
             )
             return IncidentRunResult(

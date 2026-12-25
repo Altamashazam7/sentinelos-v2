@@ -316,6 +316,47 @@ async def test_docker_green_failure_skips_existing_tests(checkout: Path) -> None
     assert executor.cleanup_calls()
 
 
+async def test_docker_green_failure_preserves_assertion_tail_over_pytest_warning(
+    checkout: Path,
+) -> None:
+    pytest_warning = (
+        "/usr/local/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: "
+        "PytestDeprecationWarning: The configuration option "
+        '"asyncio_default_fixture_loop_scope" is unset.\n'
+        "See page https://pytest-asyncio.readthedocs.io/en/latest/reference/"
+        "configuration.html#asyncio_default_fixture_loop_scope for information.\n"
+    )
+
+    def handler(args: list[str], index: int) -> Any:
+        del index
+        if args[:2] == ["docker", "exec"] and "pytest" in " ".join(args):
+            executor.pytest_calls += 1
+            if executor.pytest_calls == 1:
+                return _command_result(1, "FAILED red\nE AssertionError: red", "")
+            if executor.pytest_calls == 2:
+                return _command_result(
+                    1,
+                    "=================================== FAILURES ===================================\n"
+                    "E   AssertionError: expected Decimal('2') got 2.0\n"
+                    "FAILED tests/test_regression.py - AssertionError\n",
+                    pytest_warning + ("noise line for truncation\n" * 300),
+                )
+            return _command_result(0, "1 passed")
+        return None
+
+    executor = FakeDockerExecutor(handler)
+    result = await _docker_runner(executor).run_red_green(_make_request(checkout))
+
+    assert result.red_before_pass is True
+    assert result.green_after_pass is False
+    assert result.validated is False
+    assert "PytestDeprecationWarning" not in result.stderr
+    assert "See page https://pytest-asyncio" not in result.stderr
+    assert "FAILURES" in result.stderr
+    assert "AssertionError: expected Decimal('2') got 2.0" in result.stderr
+    assert executor.cleanup_calls()
+
+
 async def test_docker_existing_test_regression_marks_invalid(checkout: Path) -> None:
     def handler(args: list[str], index: int) -> Any:
         del index

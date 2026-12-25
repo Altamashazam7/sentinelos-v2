@@ -26,6 +26,7 @@ from app.pipeline.stage_ingest import EvidenceBundle
 from app.schemas import PatchProposal, RootCauseHypothesis
 from app.security import scrub_text
 from app.services.llm_router import LLMResult, LLMRouter
+from app.services.output import format_failure_excerpt
 from app.services.repository import (
     RepositoryError,
     RepositoryPathError,
@@ -871,7 +872,13 @@ def build_invalid_diff_retry_feedback(reason: str) -> str:
     return (
         "Previous patch attempt was rejected during unified diff syntax validation.\n"
         f"Exact parser error: {scrub_text(reason)}\n"
-        "Fix the unified diff and return the complete JSON patch. Count every context "
+        "Fix the unified diff and return the complete JSON patch. Use only a standard "
+        "`git diff` unified diff with `--- a/...` and `+++ b/...` headers and "
+        "`@@ -old_start,old_count +new_start,new_count @@` hunk headers. Never use "
+        "Codex/apply_patch markers (`*** Begin Patch`, `*** End Patch`, "
+        "`*** Update File:`, `*** Add File:`, `*** Delete File:`, "
+        "`*** End of File ***`); those `***` markers are invalid unified diff syntax "
+        "and must be removed completely. Count every context "
         "(' '), removal ('-'), and addition ('+') line inside each hunk body, and make "
         "every @@ -old_start,old_count +new_start,new_count @@ header match those exact "
         "counts. Every context (unchanged) line inside a hunk body MUST begin with a "
@@ -888,8 +895,10 @@ You receive the incident evidence bundle, the root-cause diagnosis, read-only so
 excerpts and (on retries) the exact sandbox failure stderr.
 
 Return ONLY a single JSON object with these exact keys and no others:
-- "unified_diff": a valid unified diff fixing the root cause (use `--- a/path` and
-  `+++ b/path` headers and `@@ -old_start,old_count +new_start,new_count @@` hunks)
+- "unified_diff": a standard `git diff` unified diff fixing the root cause. Use
+  `--- a/path` and `+++ b/path` file headers and
+  `@@ -old_start,old_count +new_start,new_count @@` hunk headers (for example
+  `--- a/app/module.py`, `+++ b/app/module.py`, `@@ -10,2 +10,2 @@`)
 - "target_files": list of repo-relative POSIX paths modified by the diff
   (do not list regression_test_path unless unified_diff also modifies it)
 - "regression_test_path": repo-relative path for the regression test under tests/
@@ -903,6 +912,10 @@ Hard guardrails (violations block the incident before sandboxing):
   (uv.lock, package-lock.json, poetry.lock, yarn.lock, pnpm-lock.yaml, go.sum).
 - Keep the change minimal: respect the configured max files and max changed lines.
 - Never embed credentials, API keys or private keys.
+- Return only standard unified diff syntax in `unified_diff`. Never use Codex/
+  apply_patch envelope markers (`*** Begin Patch`, `*** End Patch`,
+  `*** Update File:`, `*** Add File:`, `*** Delete File:`, `*** End of File ***`);
+  any `***` marker line is rejected before sandboxing.
 - Hunk body lines must each start with exactly one prefix character: a single
   leading space (' ') for context (unchanged) lines, '-' for removal lines, and
   '+' for addition lines. Never strip the leading space from context lines.
@@ -926,6 +939,10 @@ def build_patch_user_prompt(
     parts = [
         f"Patch generation attempt {attempt_number}.",
         f"Limits: max_diff_files={max_diff_files}, max_diff_lines={max_diff_lines}.",
+        "Diff format: standard `git diff` unified diff only (`--- a/path`, "
+        "`+++ b/path`, `@@ -old_start,old_count +new_start,new_count @@` hunks). "
+        "Never use Codex/apply_patch markers (`*** Begin Patch`, `*** End Patch`, "
+        "`*** Update File:`, `*** End of File ***`).",
         "",
         "Incident evidence bundle (JSON):",
         evidence.compact_json(),
@@ -936,7 +953,7 @@ def build_patch_user_prompt(
     if source_context.strip():
         parts.extend(["", "Read-only source excerpts:", source_context])
     if previous_failure and previous_failure.strip():
-        bounded = previous_failure[:MAX_PREVIOUS_FAILURE_CHARS]
+        bounded = format_failure_excerpt(previous_failure, max_bytes=MAX_PREVIOUS_FAILURE_CHARS)
         parts.extend(
             [
                 "",

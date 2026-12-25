@@ -21,6 +21,7 @@ from app.services.repository import (
     CommitInfo,
     GitCommandError,
     find_related_files,
+    find_symbol_definitions,
     get_dependency_manifest,
     get_recent_commits,
     resolve_checkout_path,
@@ -108,6 +109,20 @@ class CommitEvidence(BaseModel):
     files: list[str] = Field(default_factory=list)
 
 
+class SymbolDefinitionEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str
+    kind: str
+    file: str
+    line: int
+    snippet: str
+
+    @property
+    def location(self) -> str:
+        return f"{self.file}:{self.line}"
+
+
 class EvidenceBundle(BaseModel):
     """Compact, scrubbed evidence passed to diagnosis (never raw secrets)."""
 
@@ -120,6 +135,7 @@ class EvidenceBundle(BaseModel):
     failing_tests: list[str] = Field(default_factory=list)
     recent_commits: list[CommitEvidence] = Field(default_factory=list)
     related_files: list[str] = Field(default_factory=list)
+    symbol_definitions: list[SymbolDefinitionEvidence] = Field(default_factory=list)
     dependency_manifests: dict[str, str] = Field(default_factory=dict)
     logs_excerpt: str = ""
     diff_excerpt: str = ""
@@ -144,6 +160,18 @@ class EvidenceBundle(BaseModel):
             ]
         if self.related_files:
             data["related_files"] = list(self.related_files)
+        if self.symbol_definitions:
+            data["symbol_definitions"] = [
+                {
+                    "symbol": item.symbol,
+                    "kind": item.kind,
+                    "file": item.file,
+                    "line": item.line,
+                    "location": item.location,
+                    "snippet": item.snippet,
+                }
+                for item in self.symbol_definitions
+            ]
         if self.dependency_manifests:
             data["dependency_manifests"] = dict(self.dependency_manifests)
         if self.logs_excerpt:
@@ -184,6 +212,10 @@ class EvidenceBundle(BaseModel):
         if self.related_files:
             lines.append("Related files:")
             lines.extend(f"  - {path}" for path in self.related_files)
+        if self.symbol_definitions:
+            lines.append("Symbol definitions:")
+            for item in self.symbol_definitions:
+                lines.append(f"  - {item.kind} {item.symbol} at {item.location}: {item.snippet}")
         if self.dependency_manifests:
             lines.append("Dependency manifests:")
             for name, excerpt in self.dependency_manifests.items():
@@ -532,6 +564,9 @@ def _shrink_once(bundle: EvidenceBundle, excess_chars: int) -> bool:
     if bundle.related_files:
         bundle.related_files.pop()
         return True
+    if bundle.symbol_definitions:
+        bundle.symbol_definitions.pop()
+        return True
     if bundle.failing_tests:
         bundle.failing_tests.pop()
         return True
@@ -732,6 +767,7 @@ def build_evidence_bundle(
 
     dependency_manifests: dict[str, str] = {}
     related_files: list[str] = []
+    symbol_definitions: list[SymbolDefinitionEvidence] = []
     recent_commits: list[CommitEvidence] = []
     if checkout_resolved is not None:
         raw_manifests = get_dependency_manifest(
@@ -743,6 +779,25 @@ def build_evidence_bundle(
             name: truncate_text(scrub_text(content), max_manifest_chars)
             for name, content in raw_manifests.items()
         }
+        symbol_query = "\n".join(
+            part for part in (clean_title, clean_error, analysis_text) if part and part.strip()
+        )
+        raw_symbols = find_symbol_definitions(
+            checkout_resolved,
+            symbol_query,
+            title=clean_title,
+            repository_root=repository_root,
+        )
+        symbol_definitions = [
+            SymbolDefinitionEvidence(
+                symbol=item.symbol,
+                kind=item.kind,
+                file=item.file,
+                line=item.line,
+                snippet=truncate_text(scrub_text(item.snippet), 240),
+            )
+            for item in raw_symbols
+        ]
         query = "\n".join(
             part
             for part in (
@@ -753,13 +808,19 @@ def build_evidence_bundle(
             )
             if part and part.strip()
         )
+        ranked_related: list[str] = []
         if query.strip():
-            related_files = find_related_files(
+            ranked_related = find_related_files(
                 checkout_resolved,
                 query,
                 max_results=max_related_files,
                 repository_root=repository_root,
             )
+        merged_related: list[str] = []
+        for path in (*[item.file for item in symbol_definitions], *ranked_related):
+            if path not in merged_related:
+                merged_related.append(path)
+        related_files = merged_related[:max_related_files]
         touching = _existing_touching_paths(checkout_resolved, stack_frames, failing_tests, [])
         if not touching and related_files:
             touching = _existing_touching_paths(checkout_resolved, [], [], related_files[:3])
@@ -782,6 +843,7 @@ def build_evidence_bundle(
         failing_tests=failing_tests,
         recent_commits=recent_commits,
         related_files=related_files,
+        symbol_definitions=symbol_definitions,
         dependency_manifests=dependency_manifests,
         logs_excerpt=logs_excerpt,
         diff_excerpt=truncate_text(scrub_text(diff or ""), max_diff_chars),

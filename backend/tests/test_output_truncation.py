@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from app.services.output import DEFAULT_MAX_OUTPUT_BYTES, truncate_output
+from app.services.output import (
+    DEFAULT_MAX_OUTPUT_BYTES,
+    format_failure_excerpt,
+    strip_pytest_warning_noise,
+    truncate_output,
+    truncate_output_tail,
+)
 
 
 def test_short_and_exact_limit_outputs_are_unchanged() -> None:
@@ -57,6 +63,47 @@ def test_tiny_budget_returns_bounded_marker() -> None:
     assert len(result.encode("utf-8")) <= 16
     assert result.startswith("\n...[truncated")
     assert result.encode("ascii").decode("ascii") == result
+
+
+def test_failure_excerpt_strips_pytest_warning_noise_and_preserves_assertion_tail() -> None:
+    warning = (
+        "/usr/local/lib/python3.12/site-packages/pytest_asyncio/plugin.py:306: "
+        "PytestDeprecationWarning: The configuration option "
+        '"asyncio_default_fixture_loop_scope" is unset.\n'
+        "See page https://pytest-asyncio.readthedocs.io/en/latest/reference/"
+        "configuration.html#asyncio_default_fixture_loop_scope for information.\n"
+    )
+    text = (
+        warning
+        + "middle noise line\n" * 400
+        + "=================================== FAILURES ===================================\n"
+        + "E   AssertionError: expected Decimal('2') got 2.0\n"
+        + "FAILED tests/test_charges_regression.py::test_charge_returns_decimal - AssertionError\n"
+    )
+    excerpt = format_failure_excerpt(text, max_bytes=300)
+
+    assert "PytestDeprecationWarning" not in excerpt
+    assert "See page https://pytest-asyncio" not in excerpt
+    assert "FAILURES" in excerpt
+    assert excerpt.endswith("AssertionError")
+    assert len(excerpt.encode("utf-8")) <= 300
+    assert "truncated" in excerpt
+
+    assert format_failure_excerpt("  AssertionError: boom  \n") == "AssertionError: boom"
+    assert format_failure_excerpt(warning) == ""
+    assert strip_pytest_warning_noise("keep me\n" + warning + "keep too\n") == (
+        "keep me\nkeep too\n"
+    )
+
+    tail = truncate_output_tail("HEAD-" + ("x" * 5000) + "-AssertionError", max_bytes=128)
+    assert len(tail.encode("utf-8")) <= 128
+    assert tail.endswith("-AssertionError")
+    assert "HEAD-" not in tail
+    assert tail.startswith("...[truncated ")
+    with pytest.raises(ValueError):
+        truncate_output_tail("text", max_bytes=0)
+    with pytest.raises(TypeError):
+        strip_pytest_warning_noise(b"not text")  # type: ignore[arg-type]
 
 
 def test_invalid_arguments_raise() -> None:
