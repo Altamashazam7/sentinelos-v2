@@ -4,11 +4,11 @@
 
 [Live Dashboard](https://sentinelos-v2.vercel.app) · [API Health](https://sentinelos-v2-production.up.railway.app/health) · [Repository](https://github.com/Altamashazam7/sentinelos-v2)
 
-[https://img.shields.io/badge/Python-3.12-1E3A5F?style=flat-square&logo=python&logoColor=white]
-[https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white]
-[https://img.shields.io/badge/React-TypeScript-2B5B84?style=flat-square&logo=react&logoColor=white]
-[https://img.shields.io/badge/Sandbox-Daytona%20EU-111827?style=flat-square]
-[https://img.shields.io/badge/Status-Live%20Production-16A34A?style=flat-square]
+![Python 3.12](https://img.shields.io/badge/Python-3.12-1E3A5F?style=flat-square&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-TypeScript-2B5B84?style=flat-square&logo=react&logoColor=white)
+![Daytona](https://img.shields.io/badge/Sandbox-Daytona%20EU-111827?style=flat-square)
+![Status](https://img.shields.io/badge/Status-Live%20Production-16A34A?style=flat-square)
 
 ---
 
