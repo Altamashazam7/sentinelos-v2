@@ -1,124 +1,138 @@
-# SentinelOS
+# SentinelOS v2
 
-**Connect GitHub + Sentry. When a failing CI workflow or production exception occurs, SentinelOS investigates the evidence, generates a minimal fix and a regression test that flips red → green inside an isolated sandbox, and opens a review-ready pull request — never merging without human approval.**
+**Live human-gated SaaS that turns failed GitHub Actions CI runs into sandbox-verified bot pull requests.**
 
-If confidence is low or sandbox validation fails, SentinelOS posts a clean diagnostic triage result (root cause + evidence + what failed) instead of a noisy PR.
+[Live Dashboard](https://sentinelos-v2.vercel.app) · [API Health](https://sentinelos-v2-production.up.railway.app/health) · [Repository](https://github.com/Altamashazam7/sentinelos-v2)
 
-## Quickstart
+[https://img.shields.io/badge/Python-3.12-1E3A5F?style=flat-square&logo=python&logoColor=white]
+[https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white]
+[https://img.shields.io/badge/React-TypeScript-2B5B84?style=flat-square&logo=react&logoColor=white]
+[https://img.shields.io/badge/Sandbox-Daytona%20EU-111827?style=flat-square]
+[https://img.shields.io/badge/Status-Live%20Production-16A34A?style=flat-square]
 
-```bash
-just install              # uv sync --directory backend --all-extras
-cp backend/.env.example backend/.env
-docker compose up -d redis
-just sandbox              # build local hardened sandbox image
-just dev                  # FastAPI API on http://localhost:8000
-just worker               # ARQ worker + 60s reconciliation sweep
-just frontend             # Vite dashboard on http://localhost:5173
+---
+
+## Overview
+
+SentinelOS v2 automates CI failure triage without sacrificing human control. When a GitHub Actions workflow fails, it ingests and scrubs the failure logs, locates the offending code symbol, generates a minimal unified-diff patch alongside a standalone regression test, proves the fix inside an isolated **Daytona EU Python 3.12 sandbox**, and waits for SHA-256-verified human approval before opening a pull request via the `sentinelos-v2-app[bot]` GitHub App.
+
+**Never auto-merges.** Every patch passes red-before, green-after, and existing-test verification plus cryptographic hash checks (`diff_sha256` and `test_sha256`) before checkout and push.
+
+---
+
+## Architecture & 6-Stage Pipeline
+
+```mermaid
+flowchart LR
+  A["1. Ingest<br/>(GitHub Actions Logs)"] --> B["2. Diagnose<br/>(Symbol Lookup + JSON)"]
+  B --> C["3. Patch<br/>(Unified Diff + Test)"]
+  C --> D["4. Sandbox Verify<br/>(Daytona EU Py3.12)"]
+  D --> E["5. Human Gate<br/>(SHA-256 Approval)"]
+  E --> F["6. Open Bot PR<br/>(Ephemeral Checkout)"]
 ```
 
-Production (Railway API deploy) applies Alembic migrations automatically (`python -m app.railway_api` runs `alembic upgrade head` before Uvicorn); for manual/local Postgres runs: `uv run --directory backend alembic upgrade head`. Local SQLite initializes its schema automatically.
-
-Useful commands:
-
-```bash
-just test                 # backend pytest
-just lint                 # ruff check + format check
-just bench                # benchmark harness → eval/results_<timestamp>.json
-python demo-repo/setup_demo.py   # disposable demo repo with a real failing test
-```
-
-See [RUNBOOK.md](RUNBOOK.md) for local setup, environment variables, deployment, and troubleshooting. See [ARCHITECTURE.md](ARCHITECTURE.md) for the pipeline, data model, and security design.
-
-## Locked-In Stack
-
-| Layer | Technology |
+| Stage | What Happens |
 | --- | --- |
-| Frontend | Vercel, React 18, TypeScript strict, Vite, Tailwind |
-| Database | Supabase Postgres + `pgvector` + RLS (SQLite + `aiosqlite` for local offline mode) |
-| Auth | Supabase Auth (GitHub OAuth), strict JWT verification, backend API keys |
-| API + Worker | Railway: FastAPI + ARQ + Redis |
-| Sandbox | Daytona (burst-only cloud) + hardened Docker (local) |
-| LLM Router | LiteLLM Python SDK in-process (NVIDIA NIM, Anthropic, Gemini, OpenAI, OpenRouter, Ollama) |
-| Observability | Langfuse (scrubbed LLM traces) + Sentry (app crashes) + JSON logs |
-| Billing | Stripe (Team $299/mo, Growth $999/mo, Enterprise custom, usage overages) |
-| Triggers & Git | GitHub App + Sentry webhooks, approval-gated PRs |
+| **1. Ingest** | Downloads failed GitHub Actions logs with manual-redirect `Authorization` stripping (1 MB cap, 100 KB tail) and redacts secrets. |
+| **2. Diagnose** | Runs bounded read-only symbol-definition lookup (`find_symbol_definitions()`) across repository source files and produces structured root-cause JSON. |
+| **3. Patch** | Generates a strict unified diff plus a new standalone `test_sentinelos_regression_*.py` test, deterministically recounts `@@` hunk headers, and rejects Codex patch markers. |
+| **4. Sandbox Verify** | Bootstraps allowlisted Python dependencies inside an isolated Daytona EU sandbox (`Python 3.12.10`, `pytest 9.2.0`, `git 2.39.5`) and verifies red-before, green-after, and existing tests. |
+| **5. Human Gate** | Displays diff, test output, confidence, and cost in the dashboard. Approval verifies exact `diff_sha256` and `test_sha256` hashes before proceeding. |
+| **6. Ephemeral PR** | Executes `ephemeral_apply_checkout()` across separate API/worker containers using per-command `GIT_CONFIG_*` HTTP `extraHeader` auth (tokens never hit URLs or `.git/config`) and opens the bot PR. |
 
-## How It Works
+---
 
-A deterministic 4-stage worker pipeline replaces unverified chat loops:
+## Verified Production Proof & Benchmarks
 
-1. **Ingest** — scrubs secrets/PII, extracts failing logs/stack traces, and builds a token-budgeted evidence bundle with zero LLM calls.
-2. **Diagnose** — one strict-JSON LiteLLM call produces a root-cause hypothesis, target files, fix plan, and confidence score.
-3. **Patch & Validate** — one strict-JSON LiteLLM call produces a minimal unified diff + regression test; guardrails reject forbidden paths, oversized diffs, and invalid hunks. A burst-only sandbox must prove:
-   - regression test fails before the patch (red),
-   - regression test passes after the patch (green),
-   - existing affected tests still pass.
+### Live End-to-End Canary Run (`Altamashazam7/sentinelos-canary`)
 
-   Exact sandbox stderr feeds bounded repair retries. Invalid LLM JSON gets one repair retry, then blocks visibly.
-4. **Deliver & Learn** — validated patches wait in `awaiting_approval`. Applying requires explicit human approval plus exact `diff_sha256` and `test_sha256` matches, re-verifies in a sandbox, applies in an isolated worktree, pushes a branch (`sentinelos/fix-...`, never `main`), and opens a GitHub PR — never auto-merged. Rejections and feedback are stored for incident memory.
+| Metric | Verified Result |
+| --- | --- |
+| Pull Request | PR #1 merged into `main` (`4aa979d`, `+2 / -2` in `app/pricing.py`) |
+| Author | `sentinelos-v2-app[bot]` (human-approved) |
+| Confidence | `95%` |
+| Validation | Red-before passed · Green-after passed · Existing tests passed |
+| Duration | `1m 9s` total / `7.16s` Daytona sandbox |
+| LLM Cost | `$0.0088` |
 
-## Security & Hardening Guarantees
+### Dashboard ROI Scorecard (Verified `2026-12-25`)
 
-1. **Burst-Only Daytona Sandbox** — sandbox is never kept alive during LLM inference; generate patch first → boot sandbox → execute red→green → destroy/stop in `finally:` (<45s target, 60s hard cap, per-org concurrency cap).
-2. **DB-First Webhook Ingestion** — verify HMAC → scrub secrets → insert with unique `(source, external_id)` → `202 Accepted` → enqueue ARQ; periodic worker sweep re-enqueues `queued` incidents stuck >60s.
-3. **Single-Use Cross-Origin WS Tickets** — browser fetches a 30s single-use ticket via `POST /incidents/{id}/ws-ticket` and connects to `WS /ws/incidents/replay?ticket=...`; raw JWTs never appear in query strings.
-4. **Strict Supabase JWT Verification** — signatures, `exp`, and `aud` verified; `(org_id, role)` resolved from `memberships`; every DB query scoped by `org_id`; `SUPABASE_SERVICE_ROLE_KEY` stays backend-only.
-5. **Stateless API / Shallow Worker Clones** — API never clones repos; worker uses `git clone --depth=20 --filter=blob:none` in disposable temp dirs deleted unconditionally in `finally:`; Git `safe.directory` is scoped per subprocess only.
-6. **Zero-Leak Tracing** — secrets/PII scrubbed before both LiteLLM calls and Langfuse traces; `org.zero_prompt_logging=true` traces metadata only (model, tokens, latency, USD cost, schema pass/fail).
+| Metric | Value |
+| --- | --- |
+| Incidents Processed | `8` |
+| Verified PRs | `1` |
+| Median Time to PR | `3m 8s` |
+| Average Cost / Incident | `$0.0060` |
 
-Additional controls: read-only investigation, approval-gated push requiring exact diff/test SHA-256 match, secret/PII scrubber (cloud keys, bearer tokens, private keys, password params, emails), role matrix `viewer` / `approver` / `admin`, plan-tier sandbox concurrency caps (free 1, team 3, growth 10, enterprise 50). Missing credentials or sandboxes fail cleanly with `UNAVAILABLE`/`BLOCKED` — never fake success.
+### Modern 5-Bug Python 3.12 Benchmark (`eval/modern_bugs.json`)
 
-## Benchmark
+Fixtures: `more-itertools` (#1128, #1285), `funcy` (#190), `urllib3` (#5177, #5305) — run in Daytona EU.
 
-Benchmark results are reported **only** from real runs of `eval/run_bench.py` against public bug fixtures. No numbers are estimated or hardcoded. Missing LLM credentials or sandbox dependencies fail cleanly as `UNAVAILABLE`/`BLOCKED`.
-
-```bash
-just bench
-# writes eval/results_<timestamp>.json
-```
-
-### Measured live results (`daytona` sandbox, `gemini/gemini-flash-lite-latest`)
-
-| Metric | `pallets/flask#1528` (1 fixture) | `flask#1528` + `httpx#3441` (2 fixtures) |
+| Metric | Baseline (`results_20261225T032145Z.json`) | After Localization & Guardrail Fixes (`results_20261225T040122Z.json`) |
 | --- | --- | --- |
-| Result file | `eval/results_20261220T140520Z.json` | `eval/results_20261220T141351Z.json` |
-| Total bugs | 1 | 2 |
-| Diagnosis hit rate | 1.0 | 0.5 |
-| Red-before valid rate | 1.0 | 0.0 |
-| Green-after pass rate | 0.0 | 0.0 |
-| Existing tests regression rate | 0.0 | 0.0 |
-| Median duration (sec) | 193.75 | 62.15 |
-| Mean cost (USD) | $0.014641 | $0.004953 |
-| Blocked invalid JSON count | 0 | 1 |
+| Completed Fixtures | 3 / 5 (network checkout errors on 4–5) | **5 / 5** |
+| Root-Cause Localization (`diagnosis_hit_rate`) | `0.0%` | **`100.0%` (5 / 5)** |
+| Valid Red-Before (`red_before_valid_rate`) | `40.0%` (2 / 5) | `40.0%` (2 / 5) |
+| Green-After (`green_after_pass_rate`) | `0.0%` | `0.0%` *(see Roadmap below)* |
+| Existing-Test Regressions | `0.0%` | `0.0%` |
+| Blocked Invalid JSON | `0` | `0` |
+| Mean LLM Cost | `$0.0042` | `$0.0064` |
+| Median Duration | `85.59s` | `127.46s` |
 
-**Honest note:** these are real, unedited runs using the free-tier `gemini/gemini-flash-lite-latest` model (DeepSeek returned HTTP 402 zero balance; `gemini-4-neon` returned HTTP 429 free-tier rate limit). Neither run produced a green verified patch: the first was blocked at patch generation on an invalid unified diff after repair retries, and the second blocked one fixture on invalid JSON and triaged the other below the 0.50 confidence threshold. Stronger coding models are recommended for a higher `green_after_pass_rate`.
+---
 
-**Live deployment:** dashboard at [https://sentinelos-v2.vercel.app](https://sentinelos-v2.vercel.app) · API health at [https://sentinelos-v2-production.up.railway.app/health](https://sentinelos-v2-production.up.railway.app/health).
+## Security & Reliability Highlights
 
-Sample fixtures in `eval/sample_bugs.json` are real public bugs with pre-fix base commits and expected source files (`pallets/flask#1528`, `encode/httpx#3441`). The harness clones each fixture into a disposable temp checkout, runs the real orchestrator, records measured metrics, and deletes the checkout in `finally:`. It never mutates this repository.
+- **Zero-secret-leak git operations:** Ephemeral cross-container checkouts pass tokens strictly via per-command `GIT_CONFIG_*` HTTP `extraHeader` and unconditionally clean up temp directories.
+- **Fail-closed sandbox verification:** Missing `pytest` or broken environments raise `environment_error` instead of false-positive `red_before_pass=True`.
+- **Multi-provider LLM resilience:** LiteLLM fallback chain (`groq/openai/gpt-oss-120b` → `gemini/gemini-flash-lite-latest` → `groq/qwen/qwen3.8-27b`) with jittered exponential backoff, capped `Retry-After` handling, and prompt/key redaction.
+- **Production ops:** Separate Railway API (auto-runs `alembic upgrade head` before Uvicorn) and ARQ worker services in EU West; single-line scrubbed JSON logs (`JsonFormatter`); `sos_` + 4-char API key display prefixes.
 
-## 90-Second Live Demo Checklist
+---
 
-Record **one unedited, continuous 90-second capture** showing real behavior:
+## Tech Stack
 
-- [ ] Show a real failing test (`python demo-repo/setup_demo.py`, then `pytest -q <tmp-repo>`).
-- [ ] Configure a real LLM provider + Docker (`just sandbox`) or Daytona key; confirm `/health` and worker are running.
-- [ ] Trigger an incident from the dashboard or API with the failing test evidence.
-- [ ] Show the live/persisted timeline: ingest → diagnose → patch → validate, with the real diff and red-before/green-after sandbox logs.
-- [ ] Show `awaiting_approval` with exact `diff_sha256` + `test_sha256`, approve it, and let the worker apply + push the branch.
-- [ ] Open the **real GitHub PR URL** in the browser and confirm it is open, review-ready, and not merged.
-- [ ] Do not edit or cut the recording; never substitute a placeholder PR URL.
+| Layer | Technologies |
+| --- | --- |
+| **Backend** | Python 3.12, FastAPI, ARQ, Redis `8.2.13`, PostgreSQL (Supabase), Alembic, LiteLLM |
+| **Frontend** | React, TypeScript, Vercel |
+| **Sandboxing** | Daytona EU (`sentinelos-py312-pytest`: Python `3.12.10`, pytest `9.2.0`, git `2.39.5`) |
+| **Integrations** | GitHub App (`Workflow run` & `Pull request` webhooks), Supabase Auth, Groq, Gemini |
+| **Deployment** | Railway (EU West API + ARQ worker), Vercel (Dashboard) |
 
-## Repository Layout
+---
 
-```text
-backend/         FastAPI API, ARQ worker, orchestrator/stages, services, tests, Dockerfiles, Alembic
-frontend/        React 18 + TypeScript + Vite dashboard (Vercel-ready)
-eval/            run_bench.py + real public bug fixtures
-demo-repo/       Disposable broken FastAPI/Python demo (setup_demo.py creates temp Git repo)
-.github/         CI workflow (backend lint+tests, Docker sandbox integration, frontend build)
+## Integration & Roadmap Status
+
+Verified against live `/health`:
+
+- **Configured & Live:** LLM (`groq` + `gemini`), GitHub App (`sentinelos-v2-app`), Supabase Auth, Daytona EU sandbox, PostgreSQL, Redis.
+- **Unconfigured (Planned):** Sentry, Stripe billing, Langfuse tracing.
+- **Active Engineering Focus:** Raising `green_after_pass_rate` on the modern 5-bug benchmark (local unit-tested fixes for standalone test collisions and `PYTHONPATH=src:.` fallback on `metadata-generation-failed` editable installs are complete — `432 passed, 1 skipped`, Ruff clean — pending benchmark re-run).
+
+---
+
+## Running Tests & Benchmarks
+
+```powershell
+# Backend test suite (PowerShell)
+cd backend
+uv run pytest
+
+# Modern 5-bug Python 3.12 benchmark (Daytona EU)
+$env:SANDBOX_PROVIDER="daytona"
+$env:DAYTONA_SNAPSHOT="sentinelos-py312-pytest"
+$env:SANDBOX_TIMEOUT_SECONDS="240"
+$env:LLM_MODEL="groq/openai/gpt-oss-120b"
+$env:LLM_FALLBACK_MODELS="gemini/gemini-flash-lite-latest,groq/qwen/qwen3.8-27b"
+$env:LLM_TIMEOUT_SECONDS="60"
+uv run python ..\eval\run_bench.py --fixtures ..\eval\modern_bugs.json --output-dir ..\eval --limit 5
 ```
+
+> Never commit API keys, GitHub App `.pem` keys, database URLs, or JWT secrets. Configure credentials via environment variables or your deployment platform.
+
+---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT License — see `LICENSE` for details.
